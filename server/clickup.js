@@ -35,6 +35,9 @@ export function createClickUp({ token, fetchImpl = globalThis.fetch, perMinute =
 
   async function api(method, path, body, { retries = 5, query } = {}) {
     if (!token) throw new ClickUpError('ClickUp is not connected: CLICKUP_TOKEN is not set on the server.', { status: 0 });
+    // A POST that creates something is not repeated after a network error or a 5xx: ClickUp may
+    // already have made it. Setting a custom field (POST .../field/...) is safe to repeat.
+    const repeatable = method !== 'POST' || /\/field\//.test(path);
     const qs = query ? '?' + new URLSearchParams(Object.entries(query).filter(([, v]) => v !== undefined && v !== null)).toString() : '';
     for (let attempt = 0; ; attempt++) {
       await takeToken();
@@ -46,7 +49,7 @@ export function createClickUp({ token, fetchImpl = globalThis.fetch, perMinute =
           body: body === undefined ? undefined : JSON.stringify(body),
         });
       } catch (error) {
-        if (attempt < retries) { await sleep(1000 * 2 ** attempt); continue; }
+        if (repeatable && attempt < retries) { await sleep(1000 * 2 ** attempt); continue; }
         throw new ClickUpError(`ClickUp could not be reached (${error.message}).`, { status: 0 });
       }
       const text = await res.text();
@@ -60,7 +63,7 @@ export function createClickUp({ token, fetchImpl = globalThis.fetch, perMinute =
         await sleep(Math.min(wait, 65000));
         continue;
       }
-      if (res.status >= 500 && attempt < retries) { await sleep(1500 * 2 ** attempt); continue; }
+      if (res.status >= 500 && repeatable && attempt < retries) { await sleep(1500 * 2 ** attempt); continue; }
       if (!res.ok) {
         const why = data?.err || data?.error || text.slice(0, 200);
         throw new ClickUpError(`ClickUp ${method} ${path.replace(/\?.*/, '')} failed (${res.status}): ${why}`, { status: res.status, body: data });

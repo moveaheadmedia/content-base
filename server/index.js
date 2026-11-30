@@ -34,7 +34,14 @@ const clickup = config.fakeClickUp ? createFakeClickUp({
 if (clickup) log('Using a pretend ClickUp list in memory (CLICKUP_FAKE=1). Nothing is sent to ClickUp.');
 const service = createService({ db, config, log, clickup });
 const handle = createApp({ config, db, service, log });
-const server = createServer((req, res) => { handle(req, res); });
+const server = createServer((req, res) => {
+  handle(req, res).catch(error => {
+    log(`Unhandled ${req.method} ${req.url}: ${error.stack || error.message}`);
+    if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json' });
+    res.end('{"error":"Something went wrong on the server."}');
+  });
+});
+globalThis.process.on('uncaughtException', error => log(`Uncaught: ${error.stack || error.message}`));
 server.listen(config.port, config.host, () => {
   log(`Content Base on http://${config.host}:${config.port} (ClickUp ${service.clickup.connected ? 'connected' : 'NOT connected: set CLICKUP_TOKEN'}, list ${service.settings().listId || 'not set'})`);
   service.kick(); // carry on with jobs left over from before a restart

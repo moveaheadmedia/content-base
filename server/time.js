@@ -30,7 +30,12 @@ export function msForDate(date) {
   return Date.UTC(y, m - 1, d, 12);
 }
 
-export const isISODate = s => /^\d{4}-\d{2}-\d{2}$/.test(String(s || '')) && !Number.isNaN(Date.parse(s + 'T00:00:00Z'));
+// A real calendar date: 2026-02-30 is refused (it would otherwise roll over into March).
+export const isISODate = s => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s || ''))) return false;
+  const t = Date.parse(s + 'T00:00:00Z');
+  return !Number.isNaN(t) && new Date(t).toISOString().slice(0, 10) === s;
+};
 
 // Working days skip weekends and the public holidays in `holidays` (a Set of dates).
 export function isWorkingDay(date, holidays = new Set()) {

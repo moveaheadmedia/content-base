@@ -204,3 +204,51 @@ test('time off and holidays are validated', async () => {
   assert.equal((await admin.call('POST', '/api/holidays', { date: '2026-12-31', name: 'New Year’s Eve' })).status, 200);
   assert.equal((await am.call('POST', '/api/holidays', { date: '2026-12-25', name: 'X' })).status, 403);
 });
+
+test('a malformed request line does not stop the server', async () => {
+  const net = await import('node:net');
+  const answer = await new Promise(resolve => {
+    const sock = net.connect(server.address().port, '127.0.0.1', () => sock.write('GET // HTTP/1.1\r\nHost: x\r\n\r\n'));
+    let data = '';
+    sock.on('data', d => { data += d; sock.end(); });
+    sock.on('close', () => resolve(data));
+    sock.on('error', () => resolve(data));
+  });
+  assert.match(answer, /^HTTP\/1\.1 (400|404)/);
+  assert.equal((await fetch(base + '/api/health')).status, 200);
+});
+
+test('a request whose ClickUp answer got lost is finished on retry without duplicates', async () => {
+  const st = (await admin.call('GET', '/api/state')).data;
+  const client = st.clients[0];
+  fake.loseCreateAnswer = 5; // main task + 3 subtasks fine, the 4th subtask is created but "fails"
+  const r = await admin.call('POST', '/api/requests', { clientId: client.id, title: 'Retry check', words: 500, type: 'Blog', language: 'English' });
+  const failed = await waitJob(admin, r.data.job.id);
+  assert.equal(failed.status, 'failed');
+  const again = await admin.call('POST', `/api/jobs/${failed.id}/retry`, {});
+  assert.equal(again.status, 200);
+  const done = await waitJob(admin, failed.id);
+  assert.equal(done.status, 'done', done.error);
+  const mains = [...fake.tasks.values()].filter(t => !t.parent && t.name.startsWith('Retry check'));
+  assert.equal(mains.length, 1);
+  const subs = [...fake.tasks.values()].filter(t => t.parent === mains[0].id);
+  assert.equal(subs.length, 11);
+  assert.equal(new Set(subs.map(s => s.name)).size, 11);
+});
+
+test('changing the writer moves the revision step to the new writer and updates the rate', async () => {
+  const st = (await admin.call('GET', '/api/state')).data;
+  const w2 = await admin.call('POST', '/api/writers', { name: 'Ava Reed', clickupUserId: 502, rate: 0, capacity: { mon: 1000, tue: 1000, wed: 1000, thu: 1000, fri: 1000 } });
+  const piece = st.pieces.find(p => p.id === pieceId);
+  const r = await admin.call('POST', '/api/schedule', { taskId: pieceId, writerId: w2.data.writer.id, start: piece.writing.start, due: piece.writing.due });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  const job = await waitJob(admin, r.data.job.id);
+  assert.equal(job.status, 'done', job.error);
+  const subs = [...fake.tasks.values()].filter(t => t.parent === pieceId).sort((a, b) => a.name.localeCompare(b.name));
+  assert.deepEqual(subs[2].assignees.map(a => a.id), [502]); // writing step
+  assert.deepEqual(subs[9].assignees.map(a => a.id), [502]); // revision step follows the writer
+  const main = fake.tasks.get(pieceId);
+  assert.equal(main.cf['f-writer'], 0); // Ava Reed
+  assert.equal(main.cf['f-rate'], 0);
+  assert.equal(main.cf['f-cost'], 0);
+});

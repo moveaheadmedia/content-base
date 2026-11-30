@@ -91,3 +91,10 @@ test('choosing an earlier, booked-up date moves the writer’s later pieces', ()
   const none = planChoice({ writer, openPieces: open, newPiece: { words: 500, priority: 'Normal', dateBooked: '2026-11-30' }, chosenDue: '2026-12-08', today: '2026-11-30' });
   assert.deepEqual(none.moved, []);
 });
+
+test('a chosen date never plans writing before the next working day', () => {
+  const writer = { id: 1, capacity: { mon: 1000, tue: 1000, wed: 1000, thu: 1000, fri: 1000 } };
+  const r = planChoice({ writer, openPieces: [], newPiece: { words: 3000, priority: 'Normal', dateBooked: '2026-11-30' }, chosenDue: '2026-12-02', today: '2026-11-30' });
+  assert.equal(r.start, '2026-12-01');
+  assert.equal(r.fits, false); // only Tue and Wed are left: 2,000 of 3,000 words
+});

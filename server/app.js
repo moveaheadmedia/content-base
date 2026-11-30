@@ -66,7 +66,10 @@ export function createApp({ config, db, service, log = console.log }) {
     try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new HttpError(400, 'That was not valid JSON.'); }
   }
 
-  const clientIp = req => (config.trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '') || req.socket.remoteAddress || '';
+  // Behind Coolify's proxy the client address is the LAST X-Forwarded-For entry (the proxy appends it);
+  // earlier entries come from the client and cannot be trusted.
+  const clientIp = req => (config.trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',').map(s => s.trim()).filter(Boolean).pop() : '') || req.socket.remoteAddress || '';
+  const DUMMY_HASH = hashPassword('not-a-real-password');
 
   function currentUser(req) {
     const token = readCookie(req.headers.cookie);
@@ -147,7 +150,7 @@ export function createApp({ config, db, service, log = console.log }) {
     return {
       ...base,
       clients,
-      writers: db.writers().map(w => (user.role === 'admin' ? w : { ...w, rate: undefined })),
+      writers: db.writers(),
       timeoff: db.timeoff(),
       holidays: db.holidays(),
       users: users.map(u => ({ id: u.id, name: u.name, email: user.role === 'admin' ? u.email : undefined, role: u.role, clickupUserId: u.clickupUserId, amOption: u.amOption, active: u.active, lastLoginAt: user.role === 'admin' ? u.lastLoginAt : undefined })),
@@ -226,7 +229,9 @@ export function createApp({ config, db, service, log = console.log }) {
     const ip = clientIp(req);
     if (limiter.blocked(email, ip)) throw new HttpError(429, 'Too many tries. Wait 15 minutes, or ask an admin to reset your password.');
     const u = db.userByEmail(email);
-    if (!u || !u.active || !verifyPassword(body.password, u.passwordHash)) {
+    // Always run scrypt, so the answer takes as long for an unknown email as for a known one.
+    const ok = verifyPassword(body.password, u?.passwordHash || DUMMY_HASH);
+    if (!u || !u.active || !ok) {
       limiter.fail(email, ip);
       throw new HttpError(401, 'That email and password don’t match.');
     }
@@ -478,9 +483,11 @@ export function createApp({ config, db, service, log = console.log }) {
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Content-Security-Policy', CSP);
     if (secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
-    const url = new URL(req.url, 'http://local');
-    const path = url.pathname;
+    let url;
+    let path = '';
     try {
+      try { url = new URL(req.url, 'http://local'); } catch { throw new HttpError(400, 'Bad request.'); }
+      path = url.pathname;
       if (!path.startsWith('/api/')) {
         if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Not allowed.');
         serveStatic(req, res, path);
@@ -492,10 +499,13 @@ export function createApp({ config, db, service, log = console.log }) {
         // Same-origin only: browsers send Origin on POST/DELETE; another site's page cannot pass this.
         const origin = req.headers.origin;
         const host = req.headers['x-forwarded-host'] || req.headers.host;
-        if (origin && new URL(origin).host !== host) throw new HttpError(403, 'Cross-site requests are not allowed.');
+        let originHost = '';
+        try { originHost = origin ? new URL(origin).host : ''; } catch { originHost = 'invalid'; }
+        if (origin && originHost !== host) throw new HttpError(403, 'Cross-site requests are not allowed.');
       }
       const m = r.re.exec(path);
-      const params = Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
+      let params;
+      try { params = Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])])); } catch { throw new HttpError(400, 'Bad request.'); }
       const body = req.method === 'POST' ? await readJson(req) : {};
       const user = currentUser(req);
       const out = await r.handler({ req, res, body, params, user, query: url.searchParams });

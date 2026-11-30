@@ -1,10 +1,10 @@
 // Content Base service: keeps a local copy of the ClickUp list, turns it into pieces, and
 // runs the ClickUp work (new requests, scheduling) as resumable background jobs.
 
-import { addDays, nextWorkingDay, weekday, WEEKDAY_KEYS } from '../assets/js/dates.js';
+import { addDays, weekday, WEEKDAY_KEYS } from '../assets/js/dates.js';
 import { createClickUp } from './clickup.js';
 import { buildPieces, CREATABLE_FIELDS, FIELD_NAMES, fieldMap, optionIdByName, optionsOf, PRIORITY_IDS, REQUIRED_FIELDS } from './pieces.js';
-import { dateInTz, isISODate, msForDate, todayInTz } from './time.js';
+import { addWorkingDaysSkipping, dateInTz, isISODate, msForDate, todayInTz } from './time.js';
 import { chainAfterWriting, DEFAULT_STEPS, mainDescription, stepsFromTemplate, writingDescription } from './workflow.js';
 
 const FULL_SYNC_EVERY = 30 * 60000;
@@ -296,9 +296,18 @@ export function createService({ db, config, clickup: injected, log = console.log
 
     const a = settings().assign;
     const owners = (a.owner?.length ? a.owner : a.content || []).map(Number).filter(Boolean);
+    const mainName = `${p.title} — ${client.name}`;
+    if (!state.mainId && state.mainPending) {
+      // A previous try may have created the main task before it failed: reuse it.
+      const since = Date.parse(job.createdAt) - 120000;
+      const found = (await clickup.listAllTasks(m.listId, { updatedGt: since })).find(t => !t.parent && t.name === mainName);
+      if (found) { state.mainId = found.id; state.url = found.url; save(state); }
+    }
     if (!state.mainId) {
+      state.mainPending = true;
+      save(state);
       const main = await clickup.createTask(m.listId, {
-        name: `${p.title} — ${client.name}`,
+        name: mainName,
         markdown_description: mainDescription({
           ...p, clientName: client.name, amName: am?.name, guidelineUrl: client.guidelineUrl, requestId: `#${job.id}`, requestedOn: p.requestedOn,
         }),
@@ -315,7 +324,21 @@ export function createService({ db, config, clickup: injected, log = console.log
       save(state);
     }
 
-    const reviewDue = settings().startNextWorkingDay ? nextWorkingDay(p.requestedOn) : p.requestedOn;
+    const reviewDue = settings().startNextWorkingDay ? addWorkingDaysSkipping(p.requestedOn, 1, holidaySet()) : p.requestedOn;
+    if (state.subPending || state.depPending) {
+      // Resuming: steps (and links between them) made before the failure are reused, not made twice.
+      const main = await clickup.getTask(state.mainId, { subtasks: true, markdown: false });
+      for (const sub of main.subtasks || []) {
+        const st = steps.find(x => x.name === sub.name);
+        if (st && !state.subtasks[st.num]) state.subtasks[st.num] = sub.id;
+      }
+      if (state.depPending && state.subtasks[state.depPending]) {
+        const t = await clickup.getTask(state.subtasks[state.depPending], { markdown: false });
+        const prev = steps[steps.findIndex(x => x.num === state.depPending) - 1];
+        if (prev && (t.dependencies || []).some(d => d.task_id === t.id && d.depends_on === state.subtasks[prev.num])) state.deps[state.depPending] = true;
+      }
+      save(state);
+    }
     for (const s of steps) {
       if (state.subtasks[s.num]) continue;
       const teamOpt = optionIdByName(F.team, s.team);
@@ -332,6 +355,8 @@ export function createService({ db, config, clickup: injected, log = console.log
       };
       if (s.kind === 'booking') Object.assign(body, { start_date: msForDate(p.requestedOn), due_date: msForDate(p.requestedOn), start_date_time: false, due_date_time: false });
       if (s.kind === 'review') Object.assign(body, { assignees: assigneesFor(s, { am }), start_date: msForDate(p.requestedOn), due_date: msForDate(reviewDue), start_date_time: false, due_date_time: false });
+      state.subPending = s.num;
+      save(state);
       const t = await clickup.createTask(m.listId, body);
       state.subtasks[s.num] = t.id;
       save(state);
@@ -340,6 +365,8 @@ export function createService({ db, config, clickup: injected, log = console.log
     for (let i = 1; i < steps.length; i++) {
       const s = steps[i];
       if (state.deps[s.num]) continue;
+      state.depPending = s.num;
+      save(state);
       await clickup.addDependency(state.subtasks[s.num], state.subtasks[steps[i - 1].num]);
       state.deps[s.num] = true;
       save(state);
@@ -378,8 +405,9 @@ export function createService({ db, config, clickup: injected, log = console.log
         const opt = optionIdByName(F.writer, writer.optionName || writer.name);
         if (opt) await once(`${k}:writer`, () => clickup.setField(k, F.writer.id, opt));
         else state.warnings = [...new Set([...(state.warnings || []), `"${writer.optionName || writer.name}" is not an option of the Content Writer field in ClickUp, so the field was left as it was. Add the option in ClickUp.`])];
-        if (F.rate && writer.rate) await once(`${k}:rate`, () => clickup.setField(k, F.rate.id, writer.rate));
-        if (F.cost && writer.rate && piece.words) await once(`${k}:cost`, () => clickup.setField(k, F.cost.id, +(writer.rate * piece.words).toFixed(2)));
+        // Always written (also 0), so a change of writer never leaves the old writer's rate and cost.
+        if (F.rate) await once(`${k}:rate`, () => clickup.setField(k, F.rate.id, Number(writer.rate) || 0));
+        if (F.cost) await once(`${k}:cost`, () => clickup.setField(k, F.cost.id, +((Number(writer.rate) || 0) * (piece.words || 0)).toFixed(2)));
       }
 
       const tmpl = steps.find(s => s.num === wStep.num) || steps.find(s => s.kind === 'writing');
@@ -412,10 +440,22 @@ export function createService({ db, config, clickup: injected, log = console.log
         if (!d) continue;
         lastDue = d.due;
         if (s.closed) continue;
-        const who = s.assignees.length ? [] : assigneesFor(s, { am, writer: writerForPiece(piece) || writer, language: piece.language, date: d.start });
+        // Writer steps (the revision step) follow the writer chosen now; other steps keep anyone
+        // already assigned in ClickUp and otherwise go to their team.
+        const pieceWriter = item.main ? writer : (writerForPiece(piece) || writer);
+        let assignees = null;
+        if (s.role === 'writer' && pieceWriter.clickupUserId) {
+          const writerIds = new Set(db.writers().map(x => x.clickupUserId).filter(Boolean));
+          const rem = s.assignees.map(a => a.id).filter(id => writerIds.has(id) && id !== pieceWriter.clickupUserId);
+          const add = s.assignees.some(a => a.id === pieceWriter.clickupUserId) ? [] : [pieceWriter.clickupUserId];
+          if (add.length || rem.length) assignees = { add, rem };
+        } else if (!s.assignees.length) {
+          const who = assigneesFor(s, { am, writer: pieceWriter, language: piece.language, date: d.start });
+          if (who.length) assignees = { add: who, rem: [] };
+        }
         await once(`${k}:${s.num}`, () => clickup.updateTask(s.id, {
           start_date: msForDate(d.start), start_date_time: false, due_date: msForDate(d.due), due_date_time: false,
-          ...(who.length ? { assignees: { add: who, rem: [] } } : {}),
+          ...(assignees ? { assignees } : {}),
         }));
       }
 

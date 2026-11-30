@@ -71,6 +71,11 @@ export function createLoginLimiter({ windowMs = 15 * 60000, perEmail = 8, perIp 
     hits.set(key, list);
   };
   const count = key => (hits.get(key) || []).filter(t => Date.now() - t < windowMs).length;
+  // Forget old entries now and then, so random emails cannot grow the map without end.
+  setInterval(() => {
+    const now = Date.now();
+    for (const [k, list] of hits) if (!list.some(t => now - t < windowMs)) hits.delete(k);
+  }, windowMs).unref?.();
   return {
     blocked: (email, ip) => count('e:' + String(email).toLowerCase()) >= perEmail || count('i:' + ip) >= perIp,
     fail(email, ip) { bump('e:' + String(email).toLowerCase()); bump('i:' + ip); },

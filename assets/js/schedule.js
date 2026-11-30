@@ -74,7 +74,8 @@ export function planWriter({ writer, pieces, timeOff = [], holidays = [], start 
   for (const p of pinned) {
     result[p.id] = { due: p.dueDate, days: [], fits: true };
     let left = wordsOf(p);
-    for (let d = p.dueDate; left > 0 && d >= start; d = addDays(d, -1)) left -= take(p.id, d, left);
+    const floor = p.earliestStart && p.earliestStart > start ? p.earliestStart : start;
+    for (let d = p.dueDate; left > 0 && d >= floor; d = addDays(d, -1)) left -= take(p.id, d, left);
     result[p.id].days.reverse();
     result[p.id].fits = left <= 0;
   }
@@ -137,7 +138,7 @@ export function planChoice({ writer, openPieces, newPiece, chosenDue, timeOff = 
   const earliest = startNextDay ? nextWorkingDay(today) : today;
   const before = openPieces.filter(p => p.dueDate && p.dueDate < chosenDue);
   const later = openPieces.filter(p => !p.dueDate || p.dueDate >= chosenDue);
-  const candidate = { ...newPiece, id: '__new__', pinned: true, dueDate: chosenDue };
+  const candidate = { ...newPiece, id: '__new__', pinned: true, dueDate: chosenDue, earliestStart: earliest };
   const plan = planWriter({
     writer,
     pieces: [...before.map(p => ({ ...p, pinned: true })), candidate, ...later.map(p => ({ ...p, pinned: false, earliestStart: earliest }))],
@@ -147,6 +148,5 @@ export function planChoice({ writer, openPieces, newPiece, chosenDue, timeOff = 
   const moved = later
     .map(p => ({ id: p.id, from: p.dueDate, to: plan.pieces[p.id]?.due }))
     .filter(m => m.to && (!m.from || m.to > m.from));
-  const days = mine.days.filter(d => d.date >= earliest || d.date >= today);
-  return { due: chosenDue, start: days[0]?.date || chosenDue, days, fits: mine.fits, moved, plan };
+  return { due: chosenDue, start: mine.days[0]?.date || chosenDue, days: mine.days, fits: mine.fits, moved, plan };
 }

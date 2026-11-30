@@ -84,6 +84,8 @@ export function createFakeClickUp({ listId = '901421951888', members = [], field
       for (const c of body.custom_fields || []) { const f = fieldById(c.id); if (f) t.cf[c.id] = cfValue(f, c.value); }
       if (t.status.type === 'closed') t.date_closed = t.date_done = now();
       tasks.set(id, t);
+      // Test hook: the Nth create succeeds in ClickUp but the answer is lost (like a 502 after the fact).
+      if (api.loseCreateAnswer && --api.loseCreateAnswer === 0) throw Object.assign(new Error('ClickUp POST /list/x/task failed (502): Bad gateway'), { status: 502 });
       return view(t);
     },
     async updateTask(id, body) {
