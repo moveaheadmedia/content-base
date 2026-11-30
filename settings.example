@@ -1,0 +1,26 @@
+# Content Base settings, set as environment variables (on Coolify: the app's Environment
+# Variables page). Never commit a real token or password.
+
+# ClickUp personal token of the account Content Base acts as (tasks show "created by" this account).
+CLICKUP_TOKEN=
+# The ClickUp list that holds the content pieces (Content Booking Demo 2 while testing).
+CLICKUP_LIST_ID=901421951888
+# The approved task whose subtasks every new request copies (empty = built-in 11 steps).
+CLICKUP_TEMPLATE_TASK_ID=86bcf3f2f
+# The workspace (team) id, for the member list.
+CLICKUP_TEAM_ID=9014737652
+
+# The public address, e.g. https://content-base.apps.moveaheadmedia.com (https = secure cookies).
+APP_URL=
+# First start only, when there are no accounts yet: the first Content Team Admin.
+ADMIN_EMAIL=
+ADMIN_PASSWORD=
+ADMIN_NAME=
+
+# Where the SQLite file lives (mount a volume here).
+DATA_DIR=/data
+TEAM_TIMEZONE=Asia/Bangkok
+PORT=3000
+
+# Local try-out without ClickUp: an in-memory pretend list.
+# CLICKUP_FAKE=1

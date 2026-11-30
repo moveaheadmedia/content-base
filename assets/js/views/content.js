@@ -1,44 +1,47 @@
-// Content list: every piece, with filters, quick buttons, and a side panel per piece.
-// Column names, dropdown lists, stage names and which columns show come from Settings.
+// Pieces: every content piece in the ClickUp list, with filters, and a side panel per piece
+// showing its workflow steps. Admins schedule (writer + dates) from the side panel.
 
+import { get, post, waitForJob } from '../api.js';
 import { PRIORITIES } from '../config.js';
-import { addWorkingDays, formatDate, formatStamp, monthKey, monthLabel, relativeDay } from '../dates.js';
-import { PRIORITY_RANK, suggestDueDate } from '../schedule.js';
-import { columnsFor, customField, customFields, fieldLabel, listValues, stages } from '../settings.js';
-import { customCell, customInput, customProblems, customText, readCustom } from '../custom-fields.js';
+import { addDays, formatDate, formatDay, formatStamp, monthKey, monthLabel, relativeDay } from '../dates.js';
+import { dayCapacity, PRIORITY_RANK, planChoice, suggestDueDate } from '../schedule.js';
 import {
-  closeDrawer, costOf, esc, extLink, flagsFor, flagTags, formData, ICONS, money, on, openDrawer,
-  openRevision, options, priorityTag, QUICK, rateText, safeUrl, stageChip, stageIndex, stageOf, toast, words, WRITING,
+  closeDrawer, esc, extLink, flagsFor, flagTags, ICONS, isWriting, money, on, openDrawer, options,
+  priorityTag, QUICK, rateText, safeUrl, stageChip, toast, words,
 } from '../ui.js';
 
-const FILTER_KEYS = ['q', 'month', 'writer', 'client', 'am', 'status', 'priority', 'language', 'type', 'bookedBy', 'qcBy', 'quick'];
+const FILTER_KEYS = ['q', 'month', 'writer', 'client', 'am', 'stage', 'priority', 'language', 'type', 'quick'];
 const blankFilters = () => Object.fromEntries(FILTER_KEYS.map(k => [k, '']));
+const state = { ...blankFilters(), sort: 'writerDue', more: false, showDone: false };
 
-const state = { ...blankFilters(), view: 'compact', sort: 'due', more: false };
-
-const DATE_FIELDS = ['dueDate', 'neededBy', 'dateReceived', 'dateApproved', 'dateBooked'];
+const STAGE_GROUPS = [
+  { value: 'new', label: 'To schedule', test: p => p.stage.key === 'new' },
+  { value: 'writer', label: 'With writer', test: p => !p.closed && p.stage.key !== 'new' && p.steps.find(s => !s.closed)?.role === 'writer' && p.stage.tone !== 'rev' },
+  { value: 'prod', label: 'Links and QC', test: p => !p.closed && ['links', 'qc', 'content'].includes(p.steps.find(s => !s.closed)?.role) && p.stage.key !== 'new' && p.stage.tone !== 'rev' },
+  { value: 'am', label: 'With AM or client', test: p => !p.closed && ['am', 'client'].includes(p.steps.find(s => !s.closed)?.role) && p.stage.tone !== 'rev' },
+  { value: 'rev', label: 'Revisions', test: p => p.stage.tone === 'rev' },
+  { value: 'done', label: 'Done', test: p => p.closed || p.stage.key === 'closing' },
+];
 
 export function renderContent(ctx) {
   const { el, query } = ctx;
-
-  // Links such as #/content?quick=overdue or #/content?writer=W-01 set the filters.
   const incoming = FILTER_KEYS.filter(k => query.has(k));
   if (incoming.length) {
     Object.assign(state, blankFilters());
     incoming.forEach(k => { state[k] = query.get(k); });
+    if (state.quick || state.stage === 'done') state.showDone = state.stage === 'done';
     history.replaceState(null, '', ctx.param ? `#/content/${ctx.param}` : '#/content');
   }
 
   ctx.setHeader({
-    title: 'Content',
-    subtitle: 'Every piece, from booking to handover.',
-    actions: ctx.can('book') ? `<a class="btn btn--primary" href="#/book">${ICONS.book}<span>Book content</span></a>` : '',
+    title: 'Pieces',
+    subtitle: 'Every piece in the ClickUp list, from request to client approval.',
+    actions: `${ctx.can('request') ? `<a class="btn btn--primary" href="#/request">${ICONS.request}<span>Request content</span></a>` : ''}`,
   });
 
   el.innerHTML = `
     <section class="panel filters" aria-label="Filters">${filterBar(ctx)}</section>
     <section class="panel table-panel" aria-live="polite" id="results"></section>`;
-
   drawResults(ctx);
   bindFilters(ctx);
 
@@ -46,70 +49,57 @@ export function renderContent(ctx) {
     if (event.target.closest('a')) return;
     openPiece(ctx, row.dataset.id);
   });
-  on(el, 'keydown', 'tr[data-id]', (event, row) => {
-    if (event.key === 'Enter') openPiece(ctx, row.dataset.id);
-  });
-
+  on(el, 'keydown', 'tr[data-id]', (event, row) => { if (event.key === 'Enter') openPiece(ctx, row.dataset.id); });
   if (ctx.param) openPiece(ctx, ctx.param);
 }
 
-// ---- Filters ---------------------------------------------------------------
+// ---- Filters ------------------------------------------------------------------------------------
 
 function filterBar(ctx) {
   const { store } = ctx;
-  const content = store.all('content');
-  const months = [...new Set(content.map(c => monthKey(c.dateBooked)))].sort().reverse();
-  const people = list => list.map(p => ({ value: p.id, label: p.name }));
+  const pieces = store.pieces;
+  const uniq = list => [...new Set(list.filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const months = [...new Set(pieces.map(p => monthKey(p.dateBooked)).filter(Boolean))].sort().reverse();
   const select = (name, label, items, blank) =>
     `<label class="field field--inline"><span class="sr-only">${esc(label)}</span><select name="${name}" aria-label="${esc(label)}">${options(items, state[name], { blank })}</select></label>`;
-
   return `
     <div class="filters__row">
-      <label class="search">
-        <span class="sr-only">Search</span>
-        <input type="search" name="q" value="${esc(state.q)}" placeholder="Search title, client, writer or ID" autocomplete="off">
-      </label>
-      ${select('month', 'Month booked', months.map(m => ({ value: m, label: monthLabel(m) })), 'All months')}
-      ${select('writer', fieldLabel('writerId'), people(store.all('writers')), `All ${fieldLabel('writerId').toLowerCase()}s`)}
-      ${select('status', fieldLabel('status'), stages().map(s => ({ value: s.key, label: s.label })), `All ${fieldLabel('status').toLowerCase()}s`)}
-      ${select('priority', fieldLabel('priority'), PRIORITIES, `Any ${fieldLabel('priority').toLowerCase()}`)}
+      <label class="search"><span class="sr-only">Search</span>
+        <input type="search" name="q" value="${esc(state.q)}" placeholder="Search title, client, writer, AM or ref" autocomplete="off"></label>
+      ${select('stage', 'Stage', STAGE_GROUPS.map(g => ({ value: g.value, label: g.label })), 'All open stages')}
+      ${select('writer', 'Writer', store.writers.map(w => ({ value: String(w.id), label: w.name })), 'All writers')}
+      ${select('client', 'Client', uniq(pieces.map(p => p.client)), 'All clients')}
       <button type="button" class="btn btn--small" data-act="more" aria-expanded="${state.more}" aria-controls="more-filters">More filters</button>
     </div>
     <div class="filters__row" id="more-filters" ${state.more ? '' : 'hidden'}>
-      ${select('client', fieldLabel('clientId'), people(store.all('clients')), `All ${fieldLabel('clientId').toLowerCase()}s`)}
-      ${select('am', fieldLabel('amId'), people(store.all('ams')), `All ${fieldLabel('amId')}s`)}
-      ${select('language', fieldLabel('language'), listValues('languages'), `All ${fieldLabel('language').toLowerCase()}s`)}
-      ${select('type', fieldLabel('type'), listValues('types'), `All ${fieldLabel('type').toLowerCase()}s`)}
-      ${select('bookedBy', fieldLabel('bookedBy'), people(store.all('team')), `${fieldLabel('bookedBy')} anyone`)}
-      ${select('qcBy', fieldLabel('qcBy'), people(store.all('team')), `${fieldLabel('qcBy')} anyone`)}
+      ${select('am', 'AM', uniq(pieces.map(p => p.am)), 'All AMs')}
+      ${select('month', 'Month requested', months.map(m => ({ value: m, label: monthLabel(m) })), 'All months')}
+      ${select('priority', 'Priority', PRIORITIES, 'Any priority')}
+      ${select('language', 'Language', uniq(pieces.map(p => p.language)), 'All languages')}
+      ${select('type', 'Content type', uniq(pieces.map(p => p.type)), 'All types')}
+      <label class="check"><input type="checkbox" name="showDone" ${state.showDone ? 'checked' : ''}> Include finished pieces</label>
     </div>
     <div class="filters__row filters__row--quick">
-      <div class="quick" role="group" aria-label="Quick filters">
-        ${['week', 'overdue', 'urgent', 'qc'].map(k => `<button type="button" class="chip-btn" data-quick="${k}" aria-pressed="${state.quick === k}">${esc(QUICK[k].label)}</button>`).join('')}
-        ${state.quick === 'revisions' ? `<button type="button" class="chip-btn" data-quick="revisions" aria-pressed="true">${esc(QUICK.revisions.label)}</button>` : ''}
-      </div>
-      <div class="filters__tools">
-        <label class="field field--inline"><span class="sr-only">Sort</span>
-          <select name="sort" aria-label="Sort">${options([
-            { value: 'due', label: `Sort by ${fieldLabel('dueDate').toLowerCase()} (open first)` },
-            { value: 'booked', label: 'Newest booked first' },
-            { value: 'stage', label: `Sort by ${fieldLabel('status').toLowerCase()}` },
-          ], state.sort)}</select>
-        </label>
-        <div class="seg" role="group" aria-label="Table layout">
-          <button type="button" data-view="compact" aria-pressed="${state.view === 'compact'}">Compact</button>
-          <button type="button" data-view="sheet" aria-pressed="${state.view === 'sheet'}">Sheet view</button>
-        </div>
-      </div>
+      ${Object.entries(QUICK).map(([k, q]) => `<button type="button" class="chip-btn" data-quick="${k}" aria-pressed="${state.quick === k}">${esc(q.label)}</button>`).join('')}
+      <span class="filters__tools">
+        <label class="field field--inline"><span class="sr-only">Sort</span><select name="sort" aria-label="Sort">${options([
+          { value: 'writerDue', label: 'Sort: writer due date' }, { value: 'booked', label: 'Sort: newest request' },
+          { value: 'preferred', label: 'Sort: AM preferred date' }, { value: 'priority', label: 'Sort: priority' }], state.sort)}</select></label>
+        <button type="button" class="linkish" data-act="clear">Clear filters</button>
+      </span>
     </div>`;
 }
 
 function bindFilters(ctx) {
-  const bar = ctx.el.querySelector('.filters');
-  bar.addEventListener('input', event => {
-    const t = event.target;
-    if (!t.name) return;
-    state[t.name] = t.value;
+  const { el } = ctx;
+  const bar = el.querySelector('.filters');
+  bar.addEventListener('input', e => {
+    if (e.target.name === 'q') { state.q = e.target.value; drawResults(ctx); }
+  });
+  bar.addEventListener('change', e => {
+    const t = e.target;
+    if (t.name === 'showDone') state.showDone = t.checked;
+    else if (t.name in state) state[t.name] = t.value;
     drawResults(ctx);
   });
   on(bar, 'click', '[data-quick]', (event, btn) => {
@@ -117,427 +107,296 @@ function bindFilters(ctx) {
     bar.querySelectorAll('[data-quick]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.quick === state.quick)));
     drawResults(ctx);
   });
-  on(bar, 'click', '[data-view]', (event, btn) => {
-    state.view = btn.dataset.view;
-    bar.querySelectorAll('[data-view]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.view === state.view)));
-    drawResults(ctx);
-  });
   on(bar, 'click', '[data-act="more"]', (event, btn) => {
     state.more = !state.more;
     btn.setAttribute('aria-expanded', String(state.more));
     bar.querySelector('#more-filters').hidden = !state.more;
   });
-  on(ctx.el, 'click', '[data-act="clear"]', () => {
-    Object.assign(state, blankFilters());
-    ctx.el.querySelector('.filters').innerHTML = filterBar(ctx);
+  on(bar, 'click', '[data-act="clear"]', () => {
+    Object.assign(state, blankFilters(), { showDone: false });
+    bar.innerHTML = filterBar(ctx);
     drawResults(ctx);
   });
 }
 
 function filtered(ctx) {
-  const { store, today, lookup } = ctx;
-  const revisions = store.all('revisions');
-  const q = state.q.toLowerCase();
-  const rows = store.all('content').filter(c => {
-    if (q) {
-      const hay = `${c.id} ${c.title} ${lookup.name('clients', c.clientId)} ${lookup.name('writers', c.writerId)} ${c.notes}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    if (state.month && monthKey(c.dateBooked) !== state.month) return false;
-    if (state.writer && c.writerId !== state.writer) return false;
-    if (state.client && c.clientId !== state.client) return false;
-    if (state.am && c.amId !== state.am) return false;
-    if (state.status && c.status !== state.status) return false;
-    if (state.priority && c.priority !== state.priority) return false;
-    if (state.language && c.language !== state.language) return false;
-    if (state.type && c.type !== state.type) return false;
-    if (state.bookedBy && c.bookedBy !== state.bookedBy) return false;
-    if (state.qcBy && c.qcBy !== state.qcBy) return false;
-    if (state.quick && !QUICK[state.quick]?.test(c, { today, revisions })) return false;
+  const { store, today } = ctx;
+  const q = state.q.trim().toLowerCase();
+  const group = STAGE_GROUPS.find(g => g.value === state.stage);
+  const list = store.pieces.filter(p => {
+    if (!state.showDone && !group && !state.quick && (p.closed || p.stage.key === 'closing')) return false;
+    if (group && !group.test(p)) return false;
+    if (state.quick && !QUICK[state.quick].test(p, { today })) return false;
+    if (state.writer && String(store.writerOf(p)?.id || '') !== state.writer) return false;
+    if (state.client && p.client !== state.client) return false;
+    if (state.am && p.am !== state.am) return false;
+    if (state.month && monthKey(p.dateBooked) !== state.month) return false;
+    if (state.priority && p.priority !== state.priority) return false;
+    if (state.language && p.language !== state.language) return false;
+    if (state.type && p.type !== state.type) return false;
+    if (q && ![p.title, p.client, p.writer, p.am, p.ref, p.requestedBy].some(v => String(v || '').toLowerCase().includes(q))) return false;
     return true;
   });
-
-  const FINISHED = ['approved', 'sent'];
-  const byDue = (a, b) => {
-    const fa = FINISHED.includes(a.status), fb = FINISHED.includes(b.status);
-    if (fa !== fb) return fa ? 1 : -1;
-    if ((a.dueDate || '9') !== (b.dueDate || '9')) return (a.dueDate || '9') < (b.dueDate || '9') ? -1 : 1;
-    return PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
-  };
-  const sorters = {
-    due: byDue,
-    booked: (a, b) => (a.dateBooked === b.dateBooked ? (a.id < b.id ? 1 : -1) : a.dateBooked < b.dateBooked ? 1 : -1),
-    stage: (a, b) => stageIndex(a.status) - stageIndex(b.status) || byDue(a, b),
-  };
-  return { rows: rows.sort(sorters[state.sort] || byDue), revisions };
+  const by = {
+    writerDue: (a, b) => (a.writing?.due || (a.stage.key === 'new' ? '0' : '9')).localeCompare(b.writing?.due || (b.stage.key === 'new' ? '0' : '9')),
+    booked: (a, b) => (b.dateBooked || '').localeCompare(a.dateBooked || ''),
+    preferred: (a, b) => (a.amPreferred || '9').localeCompare(b.amPreferred || '9'),
+    priority: (a, b) => (PRIORITY_RANK[a.priority] ?? 2) - (PRIORITY_RANK[b.priority] ?? 2),
+  }[state.sort];
+  return list.sort((a, b) => by(a, b) || (a.dateBooked || '').localeCompare(b.dateBooked || ''));
 }
-
-// ---- Results -----------------------------------------------------------------
 
 function drawResults(ctx) {
-  const box = ctx.el.querySelector('#results');
-  const { rows, revisions } = filtered(ctx);
-  const active = FILTER_KEYS.some(k => state[k]);
-  const total = ctx.store.all('content').length;
-
-  const head = `
-    <div class="results__head">
-      <p><strong>${rows.length}</strong> of ${total} pieces</p>
-      ${active ? '<button type="button" class="linkish" data-act="clear">Clear filters</button>' : ''}
-    </div>`;
-
-  if (!rows.length) {
-    box.innerHTML = `${head}<div class="empty"><p>No pieces match these filters.</p>${active ? '<button type="button" class="btn" data-act="clear">Clear filters</button>' : ''}</div>`;
-    return;
-  }
-  box.innerHTML = head + table(ctx, rows, revisions, state.view);
+  const { el, today } = ctx;
+  const box = el.querySelector('#results');
+  const list = filtered(ctx);
+  const totalWords = list.reduce((s, p) => s + (Number(p.words) || 0), 0);
+  box.innerHTML = `
+    <div class="results__head"><p><strong>${list.length}</strong> ${list.length === 1 ? 'piece' : 'pieces'}, ${words(totalWords)} words</p></div>
+    ${list.length ? `
+    <div class="table-scroll"><table class="table">
+      <thead><tr>
+        <th>Ref</th><th>Piece</th><th>Stage</th><th>Writer</th><th>Writer due</th><th>AM</th><th class="num">Words</th><th>Requested</th>
+      </tr></thead>
+      <tbody>${list.map(p => `
+        <tr data-id="${esc(p.id)}" tabindex="0">
+          <td class="t-id">${esc(p.ref)}</td>
+          <td class="t-title"><span>${esc(p.title)}</span><span class="t-sub">${esc(p.client)} · ${esc(p.type)} · ${esc(p.language)}</span></td>
+          <td><div class="stage-cell">${stageChip(p)}${p.priority !== 'Normal' ? priorityTag(p.priority) : ''}${flagTags(flagsFor(p, { today }))}</div></td>
+          <td>${esc(p.writer || '—')}</td>
+          <td class="t-date">${p.writing?.due ? `${esc(formatDate(p.writing.due))}${isWriting(p) ? `<span class="t-sub">${esc(relativeDay(p.writing.due, today))}</span>` : ''}` : (p.amPreferred ? `<span class="t-sub">wanted ${esc(formatDate(p.amPreferred))}</span>` : '—')}</td>
+          <td>${esc(p.am || p.requestedBy || '')}</td>
+          <td class="num">${words(p.words)}</td>
+          <td class="t-date">${esc(formatDate(p.dateBooked))}</td>
+        </tr>`).join('')}</tbody>
+    </table></div>` : '<p class="empty">No pieces match these filters.</p>'}`;
 }
 
-// One table for both views; the columns come from Settings.
-function table(ctx, rows, revisions, view) {
-  const keys = columnsFor(view).filter(k => k !== 'cost' || ctx.can('see-cost'));
-  const cells = keys.map(k => ({ key: k, label: fieldLabel(k), ...cellRule(k, ctx, revisions, view) }));
-  const compact = view === 'compact';
-
-  const body = rows.map(c => `
-    <tr data-id="${esc(c.id)}" tabindex="0">
-      <td class="t-id" data-label="ID">${esc(c.id)}</td>
-      ${cells.map(col => `<td class="${col.cls || ''}" data-label="${esc(col.label)}">${col.render(c)}</td>`).join('')}
-    </tr>`).join('');
-
-  return `
-    <div class="table-scroll${compact ? '' : ' table-scroll--sheet'}">
-      <table class="table ${compact ? 'table--compact' : 'table--sheet'}">
-        <thead><tr><th scope="col">ID</th>${cells.map(col => `<th scope="col"${col.cls?.includes('num') ? ' class="num"' : ''}>${esc(col.label)}</th>`).join('')}</tr></thead>
-        <tbody>${body}</tbody>
-      </table>
-    </div>`;
-}
-
-// How each column shows a piece.
-function cellRule(key, ctx, revisions, view) {
-  const { lookup, today } = ctx;
-  const compact = view === 'compact';
-  const date = field => ({ render: c => esc(formatDate(c[field])), cls: 't-nowrap' });
-  const link = field => ({ render: c => extLink(c[field], 'Open') });
-  const pin = c => (c.pinned ? `<span class="pin" title="Pinned date">${ICONS.pin}</span>` : '');
-
-  if (key.startsWith('custom:')) {
-    const field = customField(key.slice(7));
-    return { render: c => (field ? customCell(field, c.custom?.[field.id]) : '') };
-  }
-  switch (key) {
-    case 'title': return compact
-      ? {
-        cls: 'cell-title',
-        render: c => `<span class="t-title">${esc(c.title)}</span><span class="t-sub">${esc(lookup.name('clients', c.clientId))}<span class="t-meta">${esc(c.language)}, ${esc(c.type)}</span></span>`,
-      }
-      : { render: c => `<span class="t-clip">${esc(c.title)}</span>` };
-    case 'writerId': return { cls: 't-nowrap', render: c => esc(lookup.name('writers', c.writerId)) };
-    case 'clientId': return { cls: 't-nowrap', render: c => esc(lookup.name('clients', c.clientId)) };
-    case 'amId': return { cls: 't-nowrap', render: c => esc(lookup.name('ams', c.amId)) };
-    case 'bookedBy': return { cls: 't-nowrap', render: c => esc(lookup.person(c.bookedBy)) };
-    case 'qcBy': return { cls: 't-nowrap', render: c => esc(lookup.person(c.qcBy)) };
-    case 'language': return { render: c => esc(c.language) };
-    case 'type': return { render: c => esc(c.type) };
-    case 'words': return { cls: 'num', render: c => words(c.words) };
-    case 'cost': return { cls: 'num', render: c => money(costOf(c)) };
-    case 'dueDate': return {
-      cls: 't-nowrap',
-      render: c => `<span class="t-date">${esc(formatDate(c.dueDate))}${pin(c)}</span>${compact && WRITING.includes(c.status) && c.dueDate ? `<span class="t-sub">${esc(relativeDay(c.dueDate, today))}</span>` : ''}`,
-    };
-    case 'dateBooked': case 'dateReceived': case 'dateApproved': case 'neededBy': return date(key);
-    case 'briefLink': case 'contentLink': case 'clickupLink': return link(key);
-    case 'status': return { render: c => `<span class="stage-cell">${stageChip(c.status)}${flagTags(flagsFor(c, { today, revisions }))}</span>` };
-    case 'priority': return { render: c => priorityTag(c.priority) };
-    case 'notes': return { render: c => `<span class="t-clip">${esc(c.notes)}</span>` };
-    case 'summary': return { render: c => (c.summary ? 'Added' : '') };
-    case 'revisions': return { cls: 'num', render: c => revisions.filter(r => r.contentId === c.id).length || '' };
-    default: return { render: () => '' };
-  }
-}
-
-// ---- One piece in the side panel -----------------------------------------------
-
-function nextStage(status) {
-  if (status === 'with_client') return 'approved';
-  if (status === 'revisions') return 'qc';
-  const list = stages();
-  const next = list[stageIndex(status) + 1];
-  return next && next.key !== 'revisions' ? next.key : null;
-}
+// ---- One piece ------------------------------------------------------------------------------------
 
 function openPiece(ctx, id) {
-  const { store, lookup, today } = ctx;
-  const piece = store.get('content', id);
-  if (!piece) {
-    toast(`${id} wasn’t found. It may have been deleted.`);
-    history.replaceState(null, '', '#/content');
-    return;
-  }
+  const { store, today } = ctx;
+  const p = store.piece(id);
+  if (!p) { toast('That piece is not in the list any more.'); return; }
   if (location.hash !== `#/content/${id}`) history.replaceState(null, '', `#/content/${id}`);
+  const client = store.clientOf(p);
+  const writer = store.writerOf(p);
+  const canSchedule = ctx.can('schedule') && !p.closed && p.writing && !p.writing.closed;
 
-  const revisions = store.all('revisions').filter(r => r.contentId === id).sort((a, b) => a.round - b.round);
-  const flags = flagsFor(piece, { today, revisions });
-  const next = nextStage(piece.status);
-  const people = (tab, keep = []) => store.all(tab)
-    .filter(p => p.active !== false || keep.includes(p.id))
-    .map(p => ({ value: p.id, label: p.active === false ? `${p.name} (no access)` : p.name }));
-  const canEdit = ctx.can('edit-content');
-  const dis = canEdit ? '' : 'disabled';
-  const L = fieldLabel;
-
-  const field = (key, control, { wide = false, hint = '' } = {}) => `
-    <label class="field${wide ? ' field--wide' : ''}"><span class="field__label">${esc(L(key))}</span>${control}${hint ? `<span class="field__hint">${hint}</span>` : ''}</label>`;
-  const input = (name, type = 'text', extra = '') => `<input type="${type}" name="${name}" value="${esc(piece[name] ?? '')}" ${extra} ${dis}>`;
-  const select = (name, items, blank) => `<select name="${name}" ${dis}>${options(items, piece[name], { blank })}</select>`;
-
-  const log = store.historyFor(id);
-  const historyHtml = log.length ? log.map(h => `
-    <li>
-      <span class="log__when">${esc(formatStamp(h.at))}</span>
-      <span class="log__what"><strong>${esc(lookup.person(h.by) || 'Someone')}</strong> ${esc(h.note || (h.action === 'updated' ? 'Edited' : h.action))}
-        ${h.changes?.length ? `<span class="log__changes">${h.changes.flatMap(ch => describeChange(ch, lookup)).map(esc).join('<br>')}</span>` : ''}
-      </span>
-    </li>`).join('') : '<li class="empty-line">No changes yet.</li>';
-
-  const revisionsHtml = revisions.length ? revisions.map(r => `
-    <li class="rev">
-      <p class="rev__head"><strong>Round ${r.round}</strong> sent ${esc(formatDate(r.dateSent))}, due ${esc(formatDate(r.dueDate))}
-        ${r.dateReturned ? `, returned ${esc(formatDate(r.dateReturned))}` : '<span class="flag flag--risk">With writer</span>'}</p>
-      <p class="rev__body">${esc(r.feedback)}</p>
-    </li>`).join('') : '<li class="empty-line">No revision rounds.</li>';
-
-  const extra = customFields();
+  const fact = (label, value) => (value ? `<div><dt>${esc(label)}</dt><dd>${value}</dd></div>` : '');
+  const stepRows = p.steps.map(s => {
+    const current = !p.closed && p.steps.find(x => !x.closed)?.id === s.id;
+    return `
+      <li class="step${s.closed ? ' step--done' : ''}${current ? ' step--current' : ''}${s.optional ? ' step--optional' : ''}">
+        <span class="step__num">${esc(s.num)}</span>
+        <span class="step__main">
+          <a href="${esc(safeUrl(s.url))}" target="_blank" rel="noopener noreferrer">${esc(s.team)}: ${esc(s.title)}</a>
+          <span class="t-sub">${s.assignees.length ? esc(s.assignees.map(a => a.name).join(', ')) : 'Nobody assigned'}${s.due ? ` · ${s.start && s.start !== s.due ? `${esc(formatDay(s.start))} to ` : ''}${esc(formatDay(s.due))}` : ''}${s.closed && s.done ? ` · done ${esc(formatDate(s.done))}` : ''}</span>
+        </span>
+        <span class="step__state">${s.closed ? 'Done' : current ? 'Now' : esc(s.status)}</span>
+      </li>`;
+  }).join('');
 
   const body = `
-    <div class="piece-top">
-      <div class="stage-cell">${stageChip(piece.status)}${flagTags(flags)}${priorityTag(piece.priority)}</div>
-      <p class="muted">${esc(lookup.name('clients', piece.clientId))}, written by ${esc(lookup.name('writers', piece.writerId))}
-        ${ctx.can('see-cost') ? `<br>Cost ${esc(money(costOf(piece)))} (${words(piece.words)} words at ${esc(rateText(piece.rate))} per word)` : ''}</p>
-    </div>
-
-    ${canEdit ? `
-    <section class="d-section" aria-labelledby="move-title">
-      <h3 id="move-title">${esc(L('status'))}</h3>
-      <div class="move">
-        ${next ? `<button type="button" class="btn btn--primary" data-act="next" data-to="${next}">Move to ${esc(stageOf(next).label)}</button>` : ''}
-        <form class="move__form" data-form="move">
-          <label class="sr-only" for="move-to">Move to</label>
-          <select id="move-to" name="to">${options(stages().map(s => ({ value: s.key, label: s.label })), piece.status)}</select>
-          <button type="submit" class="btn">Move</button>
-        </form>
-        ${piece.status !== 'revisions' && !WRITING.includes(piece.status) ? '<button type="button" class="btn" data-act="show-revision">Send for revisions</button>' : ''}
-      </div>
-      <form class="rev-form" data-form="revision" hidden>
-        <label class="field field--wide"><span class="field__label">What needs to change</span><textarea name="feedback" rows="3" required placeholder="Paste or summarise the client’s feedback"></textarea></label>
-        <label class="field"><span class="field__label">Revision due</span><input type="date" name="dueDate" value="${esc(addWorkingDays(today, 2))}" required></label>
-        <div class="form-actions">
-          <button type="submit" class="btn btn--primary">Send for revisions</button>
-          <button type="button" class="btn" data-act="hide-revision">Cancel</button>
-        </div>
-      </form>
-    </section>` : ''}
-
-    <section class="d-section" aria-labelledby="details-title">
-      <h3 id="details-title">Details</h3>
-      <form class="form-grid" data-form="details" novalidate>
-        ${field('title', input('title', 'text', 'required'), { wide: true })}
-        ${field('clientId', select('clientId', people('clients', [piece.clientId])))}
-        ${field('writerId', select('writerId', people('writers', [piece.writerId])))}
-        ${field('language', select('language', listValues('languages')))}
-        ${field('type', select('type', listValues('types')))}
-        ${field('words', input('words', 'number', 'min="0" step="50"'))}
-        ${field('priority', select('priority', PRIORITIES))}
-        ${field('dueDate', `
-          <span class="due-row">${input('dueDate', 'date')}
-            ${canEdit ? '<button type="button" class="btn btn--small" data-act="suggest">Suggest</button>' : ''}</span>
-          <span class="check"><input type="checkbox" name="pinned" ${piece.pinned ? 'checked' : ''} ${dis}> Pin this date</span>`,
-          { hint: 'A pinned date is never moved by a reshuffle.' })}
-        ${field('neededBy', input('neededBy', 'date'))}
-        ${field('amId', select('amId', people('ams', [piece.amId]), 'None'))}
-        ${field('qcBy', select('qcBy', people('team', [piece.qcBy]), 'Not yet'))}
-        ${field('bookedBy', select('bookedBy', people('team', [piece.bookedBy])))}
-        ${field('dateBooked', `<input type="text" value="${esc(formatDate(piece.dateBooked))}" disabled>`)}
-        ${field('dateReceived', input('dateReceived', 'date'))}
-        ${field('dateApproved', input('dateApproved', 'date'), { hint: 'The date the client approved it.' })}
-        ${field('briefLink', input('briefLink', 'url', 'placeholder="https://"'), { wide: true })}
-        ${field('contentLink', input('contentLink', 'url', 'placeholder="https://"'), { wide: true })}
-        ${field('clickupLink', input('clickupLink', 'url', 'placeholder="https://"'), { wide: true })}
-        <span class="check field--wide"><input type="checkbox" name="summary" ${piece.summary ? 'checked' : ''} ${dis}> ${esc(L('summary'))}</span>
-        ${field('notes', `<textarea name="notes" rows="3" ${dis}>${esc(piece.notes)}</textarea>`, { wide: true })}
-        ${extra.length ? `<p class="form-group-title field--wide">More fields</p>${extra.map(f => customInput(f, piece.custom?.[f.id], { disabled: !canEdit })).join('')}` : ''}
-        <p class="form-error field--wide" role="alert" hidden></p>
-        <p class="suggest-note field--wide" aria-live="polite" hidden></p>
-        ${canEdit ? `
-        <div class="form-actions field--wide">
-          <button type="submit" class="btn btn--primary">Save changes</button>
-          <span class="links">${extLink(piece.briefLink, 'Open brief')}${extLink(piece.contentLink, 'Open content')}</span>
-        </div>` : ''}
-      </form>
-    </section>
-
-    <section class="d-section" aria-labelledby="rev-title">
-      <h3 id="rev-title">${esc(L('revisions'))}</h3>
-      <ul class="revs">${revisionsHtml}</ul>
-    </section>
-
-    <section class="d-section" aria-labelledby="log-title">
-      <h3 id="log-title">History</h3>
-      <ul class="log">${historyHtml}</ul>
-    </section>
-
-    ${ctx.can('delete-content') ? `
-    <section class="d-section d-section--danger">
-      <button type="button" class="btn btn--danger" data-act="delete">Delete ${esc(piece.id)}</button>
-      <p class="field__hint">Only the admin can delete. This can’t be undone.</p>
-    </section>` : ''}`;
+    <div class="piece-top">${stageChip(p, { long: true })}${p.priority !== 'Normal' ? priorityTag(p.priority) : ''}${flagTags(flagsFor(p, { today }))}</div>
+    <dl class="facts">
+      ${fact('Client', `${esc(p.client)}${client?.guidelineUrl ? ` · ${extLink(client.guidelineUrl, 'guidelines')}` : ''}`)}
+      ${fact('Content', esc([p.type, p.language, `${words(p.words)} words`].filter(Boolean).join(' · ')))}
+      ${fact('AM', esc(p.am || p.requestedBy || ''))}
+      ${fact('Requested', esc(formatDate(p.dateBooked)))}
+      ${fact('AM preferred date', esc(formatDate(p.amPreferred)))}
+      ${fact('AM latest date', esc(formatDate(p.amLatest)))}
+      ${fact('Writer', esc(p.writer || (p.writing?.assignees || []).map(a => a.name).join(', ')))}
+      ${fact('Writing', p.writing?.due ? esc(`${formatDate(p.writing.start || p.writing.due)} to ${formatDate(p.writing.due)}`) : '')}
+      ${ctx.can('see-cost') && p.rate ? fact('Cost', `${esc(money(p.cost))} <span class="muted">(${esc(rateText(p.rate))}/word)</span>`) : ''}
+      ${fact('Brief', p.briefLink ? extLink(p.briefLink, 'Open the brief') : '<span class="muted">No brief link</span>')}
+      ${fact('Content', p.contentLink ? extLink(p.contentLink, 'Open the content') : '')}
+      ${fact('ClickUp', `<a href="${esc(safeUrl(p.url))}" target="_blank" rel="noopener noreferrer">Open the task ${ICONS.ext}</a>`)}
+    </dl>
+    ${p.notes ? `<section class="d-section"><h3>Notes</h3><p class="t-wrap">${esc(p.notes)}</p></section>` : ''}
+    ${canSchedule ? `<section class="d-section" id="schedule-box"><h3>${p.scheduled ? 'Change the writer or dates' : 'Schedule it'}</h3><div data-schedule></div></section>` : ''}
+    <section class="d-section"><h3>Workflow in ClickUp</h3><ol class="steps">${stepRows}</ol></section>
+    ${ctx.can('see-cost') ? '<section class="d-section"><h3>History in Content Base</h3><div data-history><p class="muted">Loading…</p></div></section>' : ''}`;
 
   const panel = openDrawer({
-    label: piece.id,
-    title: piece.title,
-    body,
-    wide: true,
-    onClose: () => history.replaceState(null, '', '#/content'),
+    title: p.title, label: [p.ref, p.client].filter(Boolean).join(' · '), body, wide: true,
+    onClose: () => { if (location.hash.startsWith('#/content/')) history.replaceState(null, '', '#/content'); },
   });
-  bindPiece(ctx, panel, piece);
-}
 
-// One change, in plain words, for the history list.
-function describeChange(ch, lookup) {
-  if (ch.field === 'custom') {
-    const before = ch.from || {}, after = ch.to || {};
-    return [...new Set([...Object.keys(before), ...Object.keys(after)])]
-      .filter(k => JSON.stringify(before[k] ?? '') !== JSON.stringify(after[k] ?? ''))
-      .map(k => {
-        const f = customField(k);
-        return `${f?.label || k}: ${customText(f, before[k])} to ${customText(f, after[k])}`;
-      });
+  if (canSchedule) drawScheduler(ctx, panel.querySelector('[data-schedule]'), p, writer || (client?.usualWriterId ? store.writer(client.usualWriterId) : null));
+  if (ctx.can('see-cost')) {
+    get(`/api/pieces/${encodeURIComponent(p.id)}/history`).then(({ history }) => {
+      const box = panel.querySelector('[data-history]');
+      if (!box) return;
+      box.innerHTML = history.length ? `<ul class="log">${history.map(h => `<li><span class="log__when">${esc(formatStamp(h.at))}, ${esc(h.by)}</span> ${esc(h.action)}${h.note ? `: ${esc(h.note)}` : ''}</li>`).join('')}</ul>` : '<p class="muted">Nothing changed through Content Base yet. Changes made in ClickUp show there.</p>';
+    }).catch(() => {});
   }
-  const label = ch.field === 'pinned' ? 'Pinned date' : ch.field === 'rate' ? 'Rate' : fieldLabel(ch.field);
-  return [`${label}: ${show(ch.field, ch.from, lookup)} to ${show(ch.field, ch.to, lookup)}`];
 }
 
-function show(field, value, lookup) {
-  if (value === '' || value === null || value === undefined) return 'empty';
-  if (typeof value === 'boolean') return value ? 'yes' : 'no';
-  if (DATE_FIELDS.includes(field)) return formatDate(value);
-  if (field === 'clientId') return lookup.name('clients', value) || value;
-  if (field === 'writerId') return lookup.name('writers', value) || value;
-  if (field === 'amId') return lookup.name('ams', value) || value;
-  if (field === 'qcBy' || field === 'bookedBy') return lookup.person(value) || value;
-  if (field === 'status') return stageOf(value).label;
-  if (field === 'rate') return rateText(value);
-  const s = String(value);
-  return s.length > 60 ? `${s.slice(0, 57)}...` : s;
-}
+// ---- Scheduling -------------------------------------------------------------------------------------
 
-function bindPiece(ctx, panel, piece) {
-  const { store, today, person } = ctx;
-  const by = person.id;
-  const details = panel.querySelector('[data-form="details"]');
-  const revForm = panel.querySelector('[data-form="revision"]');
-  const error = panel.querySelector('.form-error');
+function drawScheduler(ctx, box, piece, initialWriter) {
+  const { store, today } = ctx;
+  const client = store.clientOf(piece);
+  const writers = store.writers.filter(w => w.active);
+  const label = w => {
+    const tags = [];
+    if (client?.usualWriterId === w.id) tags.push('usual writer');
+    if (client?.backupWriterId === w.id) tags.push('backup');
+    if (piece.language && w.languages?.length && !w.languages.includes(piece.language)) tags.push(`no ${piece.language}`);
+    if (!w.clickupUserId) tags.push('no ClickUp account linked');
+    return `${w.name}${tags.length ? ` (${tags.join(', ')})` : ''}`;
+  };
+  let writerId = initialWriter?.id ? String(initialWriter.id) : '';
+  let due = piece.scheduled ? piece.writing.due : '';
+  let start = piece.scheduled ? piece.writing.start : '';
+  let touched = false;
 
-  const moveTo = async to => {
-    if (to === piece.status) return;
-    if (to === 'revisions') {
-      revForm.hidden = false;
-      revForm.querySelector('textarea').focus();
-      return;
+  box.innerHTML = `
+    <form class="form-grid form-grid--tight" novalidate>
+      <label class="field field--wide"><span class="field__label">Writer</span>
+        <select name="writerId">${options(writers.map(w => ({ value: String(w.id), label: label(w) })), writerId, { blank: 'Choose a writer' })}</select></label>
+      <div class="field--wide" data-cal></div>
+      <label class="field"><span class="field__label">Start writing</span><input type="date" name="start" value="${esc(start)}"></label>
+      <label class="field"><span class="field__label">Writer due date</span><input type="date" name="due" value="${esc(due)}"></label>
+      <div class="field--wide" data-plan aria-live="polite"></div>
+      ${piece.scheduled ? '' : '<label class="check field--wide"><input type="checkbox" name="closeReview" checked> I checked the brief: close the content team review step in ClickUp</label>'}
+      <p class="form-error field--wide" role="alert" hidden></p>
+      <div class="form-actions field--wide"><button class="btn btn--primary" type="submit">${piece.scheduled ? 'Save changes to ClickUp' : 'Schedule in ClickUp'}</button></div>
+      <p class="field__hint field--wide">Saving assigns the writing step to the writer, dates every later step from the writer’s due date, gives each step to its team, and fills in Content Writer and the cost on the task. ClickUp notifies everyone.</p>
+    </form>`;
+
+  const form = box.querySelector('form');
+  const cal = box.querySelector('[data-cal]');
+  const planBox = box.querySelector('[data-plan]');
+  const error = box.querySelector('.form-error');
+  let lastPlan = null;
+
+  const calendar = w => {
+    const plan = store.planFor(w, { except: piece.id });
+    const daysOut = [];
+    for (let d = today; daysOut.length < 15; d = addDays(d, 1)) {
+      const wd = new Date(d + 'T00:00:00Z').getUTCDay();
+      if (wd === 0 || wd === 6) continue;
+      daysOut.push(d);
     }
-    const patch = { id: piece.id, status: to };
-    if (WRITING.includes(piece.status) && !WRITING.includes(to) && !piece.dateReceived) patch.dateReceived = today;
-    if (to === 'approved' && !piece.dateApproved) patch.dateApproved = today;
-    if (piece.status === 'revisions') {
-      const open = openRevision(piece.id, store.all('revisions'));
-      if (open) await store.save('revisions', { id: open.id, dateReturned: today }, { by, note: `Round ${open.round} returned` });
-    }
-    await store.save('content', patch, {
-      by, action: 'stage', note: `Moved from ${stageOf(piece.status).label} to ${stageOf(to).label}`,
-    });
-    toast(`Moved ${piece.id} to ${stageOf(to).label}.`);
-    ctx.refresh();
+    return `
+      <p class="field__label">${esc(w.name)}’s next three weeks</p>
+      <div class="mini-cal">${daysOut.map(d => {
+        const off = store.timeoff.find(t => t.writerId === w.id && d >= t.from && d <= t.to);
+        const hol = store.holidays.find(h => h.date === d);
+        const cap = dayCapacity(w, d, { timeOff: store.timeoff, holidays: store.holidays });
+        const used = plan.days[d]?.used || 0;
+        const chosen = lastPlan?.days?.find(x => x.date === d)?.words || 0;
+        const cls = off || hol ? 'off' : !cap ? 'none' : used >= cap ? 'full' : used ? 'part' : 'free';
+        const text = off ? off.reason : hol ? 'Holiday' : !cap ? 'No hours' : `${words(cap - used)} free`;
+        return `<button type="button" class="mini-cal__day mini-cal__day--${cls}${d === due ? ' is-chosen' : ''}" data-day="${d}" title="${esc(`${formatDay(d)}: ${off ? off.reason : hol ? hol.name : `${words(used)} of ${words(cap)} words booked`}`)}">
+          <span>${esc(formatDay(d))}</span><strong>${esc(text)}</strong>${chosen ? `<em>+${words(chosen)}</em>` : ''}</button>`;
+      }).join('')}</div>
+      <p class="field__hint">Click a day to make it the due date. Weekends, holidays and time off have no hours.</p>`;
   };
 
-  on(panel, 'click', '[data-act="next"]', (event, btn) => moveTo(btn.dataset.to));
-  panel.querySelector('[data-form="move"]')?.addEventListener('submit', event => {
-    event.preventDefault();
-    moveTo(new FormData(event.target).get('to'));
-  });
-  on(panel, 'click', '[data-act="show-revision"]', () => {
-    revForm.hidden = false;
-    revForm.querySelector('textarea').focus();
-  });
-  on(panel, 'click', '[data-act="hide-revision"]', () => { revForm.hidden = true; });
-
-  revForm?.addEventListener('submit', async event => {
-    event.preventDefault();
-    const { feedback, dueDate } = formData(revForm);
-    if (!feedback || !dueDate) {
-      toast('Add the feedback and a revision due date.');
-      return;
+  const update = () => {
+    const w = store.writer(writerId);
+    if (!w) { cal.innerHTML = ''; planBox.innerHTML = '<p class="muted">Choose a writer to see their calendar and the earliest date.</p>'; return; }
+    const open = store.openPiecesOf(w, { except: piece.id });
+    const newPiece = { words: piece.words, priority: piece.priority, dateBooked: piece.dateBooked };
+    const suggestion = suggestDueDate({ writer: w, openPieces: open, newPiece, timeOff: store.timeoff, holidays: store.holidays, today, startNextDay: store.settings.startNextWorkingDay !== false });
+    if (!touched && !piece.scheduled && suggestion.due) {
+      due = suggestion.due;
+      start = suggestion.days[0]?.date || due;
+      form.elements.due.value = due;
+      form.elements.start.value = start;
     }
-    const round = store.all('revisions').filter(r => r.contentId === piece.id).length + 1;
-    await store.save('revisions', { contentId: piece.id, round, feedback, dateSent: today, dueDate, dateReturned: '' }, { by, note: `Round ${round} sent` });
-    await store.save('content', { id: piece.id, status: 'revisions' }, { by, action: 'stage', note: `Sent for revisions (round ${round}), due ${formatDate(dueDate)}` });
-    toast(`${piece.id} sent to the writer for revisions.`);
-    ctx.refresh();
-  });
-
-  on(panel, 'click', '[data-act="suggest"]', () => {
-    const d = formData(details);
-    const writer = store.get('writers', d.writerId);
-    const note = panel.querySelector('.suggest-note');
-    const others = store.all('content').filter(c => c.writerId === d.writerId && WRITING.includes(c.status) && c.id !== piece.id);
-    const result = suggestDueDate({
-      writer,
-      openPieces: others,
-      newPiece: { id: piece.id, words: d.words, priority: d.priority, dateBooked: piece.dateBooked },
-      timeOff: store.all('timeoff'),
-      holidays: store.all('holidays'),
-      today,
-      startNextDay: piece.dateBooked >= today,
-    });
-    note.hidden = false;
-    if (!result.due) {
-      note.textContent = `${writer.name} has no free time in the next year. Check their daily word limits.`;
-      return;
+    lastPlan = due ? planChoice({ writer: w, openPieces: open, newPiece, chosenDue: due, timeOff: store.timeoff, holidays: store.holidays, today, startNextDay: store.settings.startNextWorkingDay !== false }) : null;
+    if (touched && lastPlan && !form.elements.start.dataset.touched) {
+      start = lastPlan.start;
+      form.elements.start.value = start;
     }
-    details.elements.dueDate.value = result.due;
-    note.textContent = `Suggested ${formatDate(result.due)} from ${writer.name}’s free time. Save changes to keep it.`;
-  });
+    cal.innerHTML = calendar(w);
 
-  details?.addEventListener('submit', async event => {
+    const titles = Object.fromEntries(open.map(x => [x.id, `${x.title} (${x.client})`]));
+    const notes = [];
+    if (!w.clickupUserId) notes.push(`<p class="warn">${esc(w.name)} has no ClickUp account linked (Writers page), so the writing step cannot be assigned yet.</p>`);
+    if (!Object.values(w.capacity || {}).some(n => n > 0)) notes.push(`<p class="warn">${esc(w.name)} has no daily word limits yet, so no date can be worked out. Set them on the Writers page.</p>`);
+    if (suggestion.due) notes.push(`<p>Earliest realistic date: <strong>${esc(formatDay(suggestion.due))}/${esc(suggestion.due.slice(0, 4))}</strong> (${esc(relativeDay(suggestion.due, today))})${due && due !== suggestion.due ? ` <button type="button" class="linkish" data-act="use-suggested">Use it</button>` : ''}</p>`);
+    if (due && piece.amLatest && due > piece.amLatest) notes.push(`<p class="warn">This is after the AM’s latest date, ${esc(formatDate(piece.amLatest))}.${client?.backupWriterId && String(client.backupWriterId) !== writerId ? ` <button type="button" class="linkish" data-act="backup">Try the backup writer</button>` : ''}</p>`);
+    else if (due && piece.amPreferred && due > piece.amPreferred) notes.push(`<p class="note">This is after the AM’s preferred date, ${esc(formatDate(piece.amPreferred))}.</p>`);
+    if (lastPlan && !lastPlan.fits) notes.push(`<p class="warn">${words(piece.words)} words don’t fit into ${esc(w.name)}’s free time by ${esc(formatDate(due))}, even after moving later work. Choose a later date or another writer.</p>`);
+    if (lastPlan?.moved.length) {
+      notes.push(`
+        <div class="note"><p>${esc(formatDate(due))} is already booked up, so ${lastPlan.moved.length === 1 ? 'this piece moves' : `these ${lastPlan.moved.length} pieces move`} later:</p>
+          <ul>${lastPlan.moved.map(m => `<li>${esc(titles[m.id] || m.id)}: ${esc(formatDay(m.from))} to <strong>${esc(formatDay(m.to))}</strong></li>`).join('')}</ul>
+          <label class="check"><input type="checkbox" name="applyMoves" checked> Move their dates in ClickUp too (their writer and AM are notified)</label>
+        </div>`);
+    }
+    planBox.innerHTML = notes.join('');
+  };
+
+  form.addEventListener('change', e => {
+    const t = e.target;
+    if (t.name === 'writerId') { writerId = t.value; if (!piece.scheduled) touched = false; }
+    if (t.name === 'due') { due = t.value; touched = true; }
+    if (t.name === 'start') { start = t.value; t.dataset.touched = '1'; }
+    if (t.name !== 'applyMoves' && t.name !== 'closeReview') update();
+  });
+  on(box, 'click', '[data-day]', (event, btn) => {
+    due = btn.dataset.day;
+    touched = true;
+    form.elements.due.value = due;
+    update();
+  });
+  on(box, 'click', '[data-act="use-suggested"]', () => { touched = false; delete form.elements.start.dataset.touched; due = ''; update(); });
+  on(box, 'click', '[data-act="backup"]', () => { writerId = String(client.backupWriterId); form.elements.writerId.value = writerId; touched = false; update(); });
+
+  form.addEventListener('submit', async event => {
     event.preventDefault();
-    const d = formData(details);
-    for (const k of Object.keys(d)) if (k.startsWith('custom__')) delete d[k];
-    const custom = readCustom(details, piece.custom || {});
     const problems = [];
-    if (!d.title) problems.push(`Add a ${fieldLabel('title').toLowerCase()}.`);
-    if (d.words === '' || d.words < 0) problems.push(`${fieldLabel('words')} must be 0 or more.`);
-    for (const k of ['briefLink', 'contentLink', 'clickupLink']) {
-      if (d[k] && !safeUrl(d[k])) problems.push(`${fieldLabel(k)} must start with https://`);
-    }
-    problems.push(...customProblems(custom));
-    if (problems.length) {
-      error.textContent = problems.join(' ');
+    const w = store.writer(writerId);
+    if (!w) problems.push('Choose a writer.');
+    if (!form.elements.due.value) problems.push('Choose the due date.');
+    if (form.elements.start.value && form.elements.due.value && form.elements.start.value > form.elements.due.value) problems.push('The start date is after the due date.');
+    if (problems.length) { error.textContent = problems.join(' '); error.hidden = false; return; }
+    error.hidden = true;
+    const applyMoves = form.elements.applyMoves ? form.elements.applyMoves.checked : false;
+    const moves = applyMoves && lastPlan ? lastPlan.moved.map(m => ({ taskId: m.id, due: m.to, start: lastPlan.plan.pieces[m.id]?.days?.[0]?.date || m.to })) : [];
+    const btn = form.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    btn.textContent = 'Saving to ClickUp…';
+    try {
+      const { job } = await post('/api/schedule', {
+        taskId: piece.id, writerId: w.id, start: form.elements.start.value || form.elements.due.value, due: form.elements.due.value,
+        closeReview: form.elements.closeReview ? form.elements.closeReview.checked : false, moves,
+      });
+      const done = await waitForJob(job.id, j => { btn.textContent = `Saving to ClickUp… (${j.progress?.done || 0} changes)`; });
+      if (done.status === 'done') {
+        toast(`${piece.title}: scheduled with ${w.name}, due ${formatDate(form.elements.due.value)}.`);
+        (done.warnings || []).forEach(x => toast(x));
+        closeDrawer({ silent: true });
+        await ctx.reload();
+      } else {
+        error.textContent = done.status === 'failed' ? `ClickUp: ${done.error} Saved steps are kept; press the button again to finish.` : 'Still working in the background. Refresh in a minute.';
+        error.hidden = false;
+        btn.disabled = false;
+        btn.textContent = 'Try again';
+        if (done.status === 'failed') {
+          btn.onclick = async ev => {
+            ev.preventDefault();
+            btn.disabled = true;
+            await post(`/api/jobs/${done.id}/retry`).catch(e => toast(e.message));
+            const again = await waitForJob(done.id);
+            if (again.status === 'done') { closeDrawer({ silent: true }); await ctx.reload(); } else { error.textContent = again.error; btn.disabled = false; }
+          };
+        }
+      }
+    } catch (e) {
+      error.textContent = e.problems?.length ? e.problems.join(' ') : e.message;
       error.hidden = false;
-      return;
+      btn.disabled = false;
+      btn.textContent = piece.scheduled ? 'Save changes to ClickUp' : 'Schedule in ClickUp';
     }
-    const patch = { id: piece.id, ...d, words: Number(d.words) || 0 };
-    if (customFields().length || piece.custom) patch.custom = custom;
-    if (d.writerId !== piece.writerId) patch.rate = store.get('writers', d.writerId).rate;
-    await store.save('content', patch, { by });
-    toast(`Saved ${piece.id}.`);
-    ctx.refresh();
   });
 
-  on(panel, 'click', '[data-act="delete"]', async () => {
-    if (!confirm(`Delete ${piece.id} "${piece.title}"? This can't be undone.`)) return;
-    await store.remove('content', piece.id, { by, note: `Deleted "${piece.title}"` });
-    closeDrawer();
-    toast(`Deleted ${piece.id}.`);
-    ctx.refresh();
-  });
+  update();
 }
+

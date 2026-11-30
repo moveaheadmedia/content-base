@@ -1,0 +1,7 @@
+.git
+.claude
+data
+tests
+tools
+*.md
+.env*

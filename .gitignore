@@ -14,6 +14,12 @@ Desktop.ini
 # Logs
 *.log
 
+# The app's database and local settings (never commit these)
+data/
+node_modules/
+.env
+.env.*
+
 # Claude Code local files
 .claude/worktrees/
 .claude/settings.local.json

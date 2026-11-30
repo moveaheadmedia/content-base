@@ -126,3 +126,27 @@ export function suggestDueDate({ writer, openPieces, newPiece, timeOff = [], hol
   const mine = after.pieces[candidate.id];
   return { due: mine.due, days: mine.days, fits: mine.fits, moved };
 }
+
+/**
+ * The admin picked a due date. The new piece is fitted into the days up to that date;
+ * pieces already due before it keep their dates, and pieces due on or after it are
+ * re-planned in queue order. Returns the pieces that would end later than now (`moved`)
+ * and whether the new piece fits by the chosen date at all.
+ */
+export function planChoice({ writer, openPieces, newPiece, chosenDue, timeOff = [], holidays = [], today, startNextDay = true }) {
+  const earliest = startNextDay ? nextWorkingDay(today) : today;
+  const before = openPieces.filter(p => p.dueDate && p.dueDate < chosenDue);
+  const later = openPieces.filter(p => !p.dueDate || p.dueDate >= chosenDue);
+  const candidate = { ...newPiece, id: '__new__', pinned: true, dueDate: chosenDue };
+  const plan = planWriter({
+    writer,
+    pieces: [...before.map(p => ({ ...p, pinned: true })), candidate, ...later.map(p => ({ ...p, pinned: false, earliestStart: earliest }))],
+    timeOff, holidays, start: today,
+  });
+  const mine = plan.pieces[candidate.id];
+  const moved = later
+    .map(p => ({ id: p.id, from: p.dueDate, to: plan.pieces[p.id]?.due }))
+    .filter(m => m.to && (!m.from || m.to > m.from));
+  const days = mine.days.filter(d => d.date >= earliest || d.date >= today);
+  return { due: chosenDue, start: days[0]?.date || chosenDue, days, fits: mine.fits, moved, plan };
+}

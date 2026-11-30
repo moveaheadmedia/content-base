@@ -1,0 +1,206 @@
+// End-to-end checks of the server against the pretend ClickUp list: sign-in, roles, an AM
+// request becoming a ClickUp task with its 11 steps, and the admin scheduling it.
+
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { createApp } from '../server/app.js';
+import { hashPassword } from '../server/auth.js';
+import { openDb } from '../server/db.js';
+import { createFakeClickUp } from '../server/fake-clickup.js';
+import { createService } from '../server/service.js';
+import { msForDate, todayInTz } from '../server/time.js';
+import { addDays, nextWorkingDay } from '../assets/js/dates.js';
+
+const LIST = '901421951888';
+let server, base, db, fake, service;
+const quiet = () => {};
+
+before(async () => {
+  db = openDb(':memory:');
+  fake = createFakeClickUp({
+    listId: LIST,
+    members: [{ id: 501, name: 'Pim Suda', guest: true }, { id: 601, name: 'Jordan Lee' }, { id: 701, name: 'Content Lead' }, { id: 702, name: 'Links' }, { id: 703, name: 'QC Monday' }],
+  });
+  const config = { timezone: 'Asia/Bangkok', webRoot: process.cwd(), secureCookies: false, trustProxy: false, clickupListId: LIST, clickupTemplateTaskId: '' };
+  service = createService({ db, config, clickup: fake, log: quiet });
+  const handle = createApp({ config, db, service, log: quiet });
+  server = createServer((req, res) => handle(req, res));
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${server.address().port}`;
+  db.addUser({ email: 'admin@example.com', name: 'Admin', role: 'admin', passwordHash: hashPassword('admin-password-1') });
+});
+
+after(() => server.close());
+
+function agent() {
+  let cookie = '';
+  const call = async (method, path, body, headers = {}) => {
+    const res = await fetch(base + path, {
+      method,
+      headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(cookie ? { Cookie: cookie } : {}), ...headers },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const set = res.headers.get('set-cookie');
+    if (set) cookie = set.split(';')[0];
+    const data = await res.json().catch(() => ({}));
+    return { status: res.status, data };
+  };
+  return { call, login: (email, password) => call('POST', '/api/login', { email, password }) };
+}
+
+async function waitJob(a, id) {
+  for (let i = 0; i < 200; i++) {
+    const { data } = await a.call('GET', `/api/jobs/${id}`);
+    if (data.job.status === 'done' || data.job.status === 'failed') return data.job;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  throw new Error('job did not finish');
+}
+
+const admin = agent();
+const am = agent();
+const viewer = agent();
+let pieceId;
+
+test('sign-in rejects a wrong password and accepts the right one', async () => {
+  assert.equal((await admin.login('admin@example.com', 'nope-nope-nope')).status, 401);
+  assert.equal((await admin.call('GET', '/api/state')).status, 401);
+  assert.equal((await admin.login('admin@example.com', 'admin-password-1')).status, 200);
+  assert.equal((await admin.call('GET', '/api/me')).data.role, 'admin');
+});
+
+test('only the page and assets/ are served, never server code or data', async () => {
+  for (const path of ['/assets/..%2fserver/db.js', '/assets/%2e%2e/server/db.js', '/assets/..%5cserver%5cdb.js', '/assets/..%2f..%2fetc/passwd', '/assets/%2e%2e%2fpackage.json']) {
+    const res = await fetch(base + path);
+    const text = await res.text();
+    assert.ok(res.status === 404 || text.startsWith('<!doctype html>'), `${path} -> ${res.status}`);
+    assert.ok(!text.includes('DatabaseSync') && !text.includes('"scripts"'), path);
+  }
+  const css = await fetch(base + '/assets/css/styles.css');
+  assert.equal(css.status, 200);
+  const page = await fetch(base + '/server/db.js');
+  assert.match(await page.text(), /^<!doctype html>/);
+});
+
+test('requests from another site are refused', async () => {
+  const r = await admin.call('POST', '/api/settings', { appName: 'X' }, { Origin: 'https://evil.example' });
+  assert.equal(r.status, 403);
+});
+
+test('admin sets up settings, a writer, a client and an AM', async () => {
+  const s = await admin.call('POST', '/api/settings', { assign: { content: [701], links: [702], owner: [701], qc: { English: { mon: [703] } } } });
+  assert.equal(s.status, 200);
+  const w = await admin.call('POST', '/api/writers', { name: 'Pim Suda', clickupUserId: 501, rate: 0.03, capacity: { mon: 1000, tue: 1000, wed: 1000, thu: 1000, fri: 1000 }, languages: ['English'] });
+  assert.equal(w.status, 200, JSON.stringify(w.data));
+  const u = await admin.call('POST', '/api/users', { name: 'Jordan Lee', email: 'jordan@example.com', role: 'am', clickupUserId: 601 });
+  assert.equal(u.status, 200);
+  assert.match(u.data.password, /^[a-z0-9]{4}(-[a-z0-9]{4}){3}$/);
+  const c = await admin.call('POST', '/api/clients', { name: 'Lotus Spa Bangkok', guidelineUrl: 'https://docs.example.com/lotus', language: 'English', usualWriterId: w.data.writer.id, amUserId: u.data.user.id });
+  assert.equal(c.status, 200, JSON.stringify(c.data));
+  const bad = await admin.call('POST', '/api/clients', { name: 'X', guidelineUrl: 'javascript:alert(1)' });
+  assert.equal(bad.status, 422);
+
+  // The AM must change the one-time password before using the app.
+  assert.equal((await am.login('jordan@example.com', u.data.password)).data.mustChangePassword, true);
+  assert.equal((await am.call('GET', '/api/state')).status, 403);
+  assert.equal((await am.call('POST', '/api/me/password', { current: u.data.password, next: 'jordan-password-2' })).status, 200);
+  assert.equal((await am.call('GET', '/api/state')).status, 200);
+
+  const v = await admin.call('POST', '/api/users', { name: 'Nic', email: 'nic@example.com', role: 'viewer' });
+  await viewer.login('nic@example.com', v.data.password);
+  await viewer.call('POST', '/api/me/password', { current: v.data.password, next: 'viewer-password-3' });
+});
+
+test('an AM request becomes a ClickUp task with 11 chained steps', async () => {
+  const st = (await am.call('GET', '/api/state')).data;
+  assert.deepEqual(st.options.language, ['English', 'Thai']);
+  const client = st.clients.find(c => c.name === 'Lotus Spa Bangkok');
+  const today = todayInTz('Asia/Bangkok');
+
+  const invalid = await am.call('POST', '/api/requests', { clientId: client.id, title: 'x', words: 10 });
+  assert.equal(invalid.status, 422);
+  assert.ok(invalid.data.problems.length >= 2);
+
+  const r = await am.call('POST', '/api/requests', {
+    clientId: client.id, title: 'Thai Massage vs Oil Massage', words: 1200, type: 'Blog', language: 'English',
+    briefLink: 'https://docs.example.com/brief', amPreferred: addDays(today, 14), priority: 'High', notes: 'Use the spa’s own photos.',
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  const job = await waitJob(am, r.data.job.id);
+  assert.equal(job.status, 'done', job.error);
+  pieceId = job.taskId;
+
+  const all = [...fake.tasks.values()];
+  const main = fake.tasks.get(pieceId);
+  const subs = all.filter(t => t.parent === pieceId).sort((a, b) => a.name.localeCompare(b.name));
+  assert.equal(main.name, 'Thai Massage vs Oil Massage — Lotus Spa Bangkok');
+  assert.equal(main.priority.id, '2');
+  assert.equal(main.cf['f-words'], 1200);
+  assert.equal(main.cf['f-client'], 2); // Lotus Spa Bangkok
+  assert.equal(main.cf['f-ref'], 'C-0001');
+  assert.equal(main.cf['f-booked'], msForDate(today));
+  assert.match(main.markdown_description, /docs\.example\.com\/lotus/);
+  assert.equal(subs.length, 11);
+  assert.equal(subs[0].status.type, 'closed'); // booking step done by the form
+  assert.deepEqual(subs[1].assignees.map(a => a.id), [701]); // review step to the content team
+  assert.equal(subs.slice(2).every(s => !s.assignees.length), true);
+  assert.equal(fake.calls.filter(c => c[0] === 'addDependency').length, 10);
+  assert.equal(subs[5].dependencies[0].depends_on, subs[4].id);
+  assert.equal(subs[2].cf['f-team'], 3); // Writer
+});
+
+test('the new piece shows as "to schedule" and AMs only see their own, without cost', async () => {
+  await admin.call('POST', '/api/sync', {});
+  const st = (await admin.call('GET', '/api/state')).data;
+  const p = st.pieces.find(x => x.id === pieceId);
+  assert.equal(p.stage.key, 'new');
+  assert.equal(p.client, 'Lotus Spa Bangkok');
+  assert.equal(p.steps.length, 11);
+  const mine = (await am.call('GET', '/api/state')).data;
+  assert.equal(mine.pieces.length, 1);
+  assert.equal(mine.pieces[0].cost, undefined);
+  assert.equal(mine.writers, undefined);
+});
+
+test('a viewer cannot schedule; the admin schedules and ClickUp is updated', async () => {
+  const st = (await admin.call('GET', '/api/state')).data;
+  const writer = st.writers[0];
+  const today = st.today;
+  let due = addDays(today, 7);
+  while ([0, 6].includes(new Date(due + 'T00:00:00Z').getUTCDay())) due = addDays(due, 1);
+  const start = nextWorkingDay(today);
+
+  assert.equal((await viewer.call('POST', '/api/schedule', { taskId: pieceId, writerId: writer.id, due })).status, 403);
+
+  const r = await admin.call('POST', '/api/schedule', { taskId: pieceId, writerId: writer.id, start, due });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  const job = await waitJob(admin, r.data.job.id);
+  assert.equal(job.status, 'done', job.error);
+
+  const main = fake.tasks.get(pieceId);
+  const subs = [...fake.tasks.values()].filter(t => t.parent === pieceId).sort((a, b) => a.name.localeCompare(b.name));
+  assert.equal(main.cf['f-writer'], 2); // Pim Suda
+  assert.equal(main.cf['f-cost'], 36);
+  assert.equal(main.status.status, 'in progress');
+  assert.equal(subs[1].status.type, 'closed'); // review step closed
+  assert.deepEqual(subs[2].assignees.map(a => a.id), [501]);
+  assert.equal(subs[2].due_date, String(msForDate(due)));
+  assert.match(subs[2].markdown_description, /docs\.example\.com\/brief/);
+  assert.deepEqual(subs[3].assignees.map(a => a.id), [702]); // links
+  assert.deepEqual(subs[5].assignees.map(a => a.id), [601]); // AM QC step to the AM
+  assert.ok(Number(subs[3].start_date) > Number(subs[2].due_date));
+
+  const after = (await admin.call('GET', '/api/state')).data.pieces.find(x => x.id === pieceId);
+  assert.equal(after.scheduled, true);
+  assert.equal(after.writer, 'Pim Suda');
+  assert.equal(after.stage.short, 'With writer');
+});
+
+test('time off and holidays are validated', async () => {
+  const st = (await admin.call('GET', '/api/state')).data;
+  assert.equal((await admin.call('POST', '/api/timeoff', { writerId: st.writers[0].id, from: '2026-12-10', to: '2026-12-01' })).status, 422);
+  assert.equal((await admin.call('POST', '/api/timeoff', { writerId: st.writers[0].id, from: '2026-12-10', to: '2026-12-11', reason: 'Sick' })).status, 200);
+  assert.equal((await admin.call('POST', '/api/holidays', { date: '2026-12-31', name: 'New Year’s Eve' })).status, 200);
+  assert.equal((await am.call('POST', '/api/holidays', { date: '2026-12-25', name: 'X' })).status, 403);
+});

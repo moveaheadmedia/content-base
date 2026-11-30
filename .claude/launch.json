@@ -2,13 +2,13 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "content-base",
-      "runtimeExecutable": "python3",
+      "name": "content-base (pretend ClickUp)",
+      "runtimeExecutable": "npm",
       "runtimeArgs": [
-        "tools/dev-server.py",
-        "8000"
+        "run",
+        "try"
       ],
-      "port": 8000
+      "port": 3000
     }
   ]
 }

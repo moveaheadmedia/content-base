@@ -1,10 +1,15 @@
 {
   "name": "content-base",
   "private": true,
-  "description": "Content team workflow dashboard for Move Ahead Media. Plain HTML, CSS and JavaScript; no build step.",
+  "description": "Content Base: AM content requests and the Content Team Admin dashboard, on top of ClickUp. Node 24, no dependencies.",
   "type": "module",
   "scripts": {
-    "test": "node --test tests/*.test.js",
-    "start": "python3 tools/dev-server.py 8000"
+    "start": "node --disable-warning=ExperimentalWarning server/index.js",
+    "try": "CLICKUP_FAKE=1 CLICKUP_LIST_ID=901421951888 APP_URL=http://localhost:3000 DATA_DIR=./data/try node --disable-warning=ExperimentalWarning server/index.js",
+    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.js",
+    "users": "node --disable-warning=ExperimentalWarning server/cli.js"
+  },
+  "engines": {
+    "node": ">=22.13"
   }
 }
