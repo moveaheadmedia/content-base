@@ -38,6 +38,16 @@ Content Team Admin: choose writer + dates ──API──▶ writer step assigne
 
 Writers never sign in here. They see only the ClickUp steps assigned to them.
 
+**Signing in** works like the CM page: **Sign in with Google**, and **Settings → Access control** decides
+who gets in. It has three lists: *Allowed email domains* (anyone on these domains, by default
+moveaheadmedia.com, .com.au and .co.uk), *Allowed emails* (specific accounts outside those domains) and
+*Admin accounts* (the Content Team Admins; always allowed). Everyone else who is allowed is an AM, unless
+the People tab makes them view-only. Taking someone off the lists signs them out at once. The Google
+OAuth client ID and secret are entered under Access control too (or set as `GOOGLE_CLIENT_ID` /
+`GOOGLE_CLIENT_SECRET`); the page shows the redirect URI to add to the client in Google Cloud Console.
+A password sign-in exists only for accounts that have a password (the first admin from `ADMIN_PASSWORD`,
+or `node server/cli.js reset-password`), to get in before Google sign-in is set up.
+
 ## The workflow in ClickUp
 
 Each request gets the subtasks of the approved template task, in order, each blocked by the one before:
@@ -114,7 +124,8 @@ See `settings.example` for the full list. The important ones:
 | `CLICKUP_TEMPLATE_TASK_ID` | The approved template task, e.g. `86bcf3f2f` (can be changed in Settings) |
 | `CLICKUP_TEAM_ID` | The workspace id (`9014737652`), for the member pickers |
 | `APP_URL` | The public https address (turns on secure cookies) |
-| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Creates the first Content Team Admin on the first start only |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | The first Content Team Admin: added to Admin accounts, and a password account on the first start only |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Optional: Google sign-in from the environment instead of Settings |
 | `DATA_DIR` | Where the SQLite database lives; put it on a volume |
 
 ### Deploying (Coolify)
@@ -138,8 +149,9 @@ node server/cli.js list-users
    give each writer their ClickUp account (guest), daily word limits, languages and rate, and each
    client their content guidelines link and usual and backup writer.
 3. **Who gets each step:** the content team, the Links team, and the QC rota.
-4. **People:** add the AMs (with their ClickUp account and their name in the Account Manager
-   field). Each one gets a one-time password to change at first sign-in.
+4. **Access control:** set up Google sign-in, check the allowed domains, add the admin accounts.
+5. **People:** add the AMs ahead of their first sign-in (or edit them afterwards) to link their ClickUp
+   account and their name in the Account Manager field.
 
 ---
 
@@ -155,6 +167,7 @@ node server/cli.js list-users
 | `server/pieces.js` | Turns ClickUp tasks into pieces; the field names Content Base reads and writes |
 | `server/db.js` | SQLite (people, sessions, writers, clients, time off, holidays, settings, jobs, history, the list copy) |
 | `server/auth.js` | Passwords (scrypt), sessions (HttpOnly cookie), sign-in limits |
+| `server/access.js` | Access control rules and Google sign-in (OpenID Connect with PKCE) |
 | `server/fake-clickup.js` | A pretend ClickUp for tests and `npm run try` |
 | `assets/js/` | The page: `app.js` (frame, roles), `store.js` (data from `/api/state`), `schedule.js` (due-date rules), `views/` (one file per screen) |
 

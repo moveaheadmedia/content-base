@@ -17,6 +17,10 @@ ADMIN_EMAIL=
 ADMIN_PASSWORD=
 ADMIN_NAME=
 
+# Optional: Google sign-in from here instead of Settings → Access control.
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+
 # Where the SQLite file lives (mount a volume here).
 DATA_DIR=/data
 TEAM_TIMEZONE=Asia/Bangkok

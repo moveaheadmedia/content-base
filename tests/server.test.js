@@ -13,8 +13,17 @@ import { msForDate, todayInTz } from '../server/time.js';
 import { addDays, nextWorkingDay } from '../assets/js/dates.js';
 
 const LIST = '901421951888';
-let server, base, db, fake, service;
+let server, base, db, fake, service, config;
 const quiet = () => {};
+
+// A pretend Google token endpoint: the "code" is the email to sign in as.
+let googleNonce = '';
+const fakeJwt = claims => ['x', Buffer.from(JSON.stringify(claims)).toString('base64url'), 'sig'].join('.');
+const googleFetch = async (url, opts) => {
+  const p = new URLSearchParams(opts.body);
+  const email = p.get('code');
+  return new Response(JSON.stringify({ id_token: fakeJwt({ iss: 'https://accounts.google.com', aud: p.get('client_id'), exp: Date.now() / 1000 + 300, nonce: googleNonce, email, email_verified: true, name: email.split('@')[0] }) }), { status: 200 });
+};
 
 before(async () => {
   db = openDb(':memory:');
@@ -22,12 +31,16 @@ before(async () => {
     listId: LIST,
     members: [{ id: 501, name: 'Pim Suda', guest: true }, { id: 601, name: 'Jordan Lee' }, { id: 701, name: 'Content Lead' }, { id: 702, name: 'Links' }, { id: 703, name: 'QC Monday' }],
   });
-  const config = { timezone: 'Asia/Bangkok', webRoot: process.cwd(), secureCookies: false, trustProxy: false, clickupListId: LIST, clickupTemplateTaskId: '' };
+  config = {
+    timezone: 'Asia/Bangkok', webRoot: process.cwd(), secureCookies: false, trustProxy: false, clickupListId: LIST, clickupTemplateTaskId: '',
+    bootstrapAdmin: { email: 'admin@example.com' }, googleClientId: '123-abc.apps.googleusercontent.com', googleClientSecret: 'test-secret',
+  };
   service = createService({ db, config, clickup: fake, log: quiet });
-  const handle = createApp({ config, db, service, log: quiet });
+  const handle = createApp({ config, db, service, log: quiet, googleFetch });
   server = createServer((req, res) => handle(req, res));
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${server.address().port}`;
+  config.appUrl = base;
   db.addUser({ email: 'admin@example.com', name: 'Admin', role: 'admin', passwordHash: hashPassword('admin-password-1') });
 });
 
@@ -38,15 +51,26 @@ function agent() {
   const call = async (method, path, body, headers = {}) => {
     const res = await fetch(base + path, {
       method,
+      redirect: 'manual',
       headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(cookie ? { Cookie: cookie } : {}), ...headers },
       body: body ? JSON.stringify(body) : undefined,
     });
     const set = res.headers.get('set-cookie');
     if (set) cookie = set.split(';')[0];
     const data = await res.json().catch(() => ({}));
-    return { status: res.status, data };
+    return { status: res.status, data, location: res.headers.get('location') || '' };
   };
-  return { call, login: (email, password) => call('POST', '/api/login', { email, password }) };
+  // Google sign-in: start (to Google), then the callback as Google would send it.
+  const google = async email => {
+    const start = await call('GET', '/api/auth/google/start');
+    assert.equal(start.status, 302);
+    const u = new URL(start.location);
+    assert.equal(u.hostname, 'accounts.google.com');
+    assert.equal(u.searchParams.get('redirect_uri'), `${base}/api/auth/google/callback`);
+    googleNonce = u.searchParams.get('nonce');
+    return call('GET', `/api/auth/google/callback?state=${encodeURIComponent(u.searchParams.get('state'))}&code=${encodeURIComponent(email)}`);
+  };
+  return { call, google, login: (email, password) => call('POST', '/api/login', { email, password }) };
 }
 
 async function waitJob(a, id) {
@@ -88,6 +112,31 @@ test('requests from another site are refused', async () => {
   assert.equal(r.status, 403);
 });
 
+test('access control: domains, emails and admins decide who signs in and as what', async () => {
+  const bad = await admin.call('POST', '/api/access', { allowedDomains: ['example.com'], allowedEmails: [], adminEmails: ['someone@example.com'] });
+  assert.equal(bad.status, 422); // cannot remove yourself from the admins
+  const ok = await admin.call('POST', '/api/access', { allowedDomains: ['example.com', '@Example.org'], allowedEmails: ['guest@other.net'], adminEmails: ['admin@example.com'] });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.deepEqual(ok.data.access.allowedDomains, ['example.com', 'example.org']);
+
+  const outsider = agent();
+  const refused = await outsider.google('someone@elsewhere.com');
+  assert.equal(refused.status, 302);
+  assert.match(decodeURIComponent(refused.location), /not allowed/);
+  assert.equal((await outsider.call('GET', '/api/me')).status, 401);
+
+  const guest = agent();
+  const welcomed = await guest.google('guest@other.net');
+  assert.equal(welcomed.location, '/');
+  const me = (await guest.call('GET', '/api/me')).data;
+  assert.equal(me.role, 'am');
+  assert.equal(me.hasPassword, false);
+
+  // A stale or replayed state is refused.
+  const again = await guest.call('GET', '/api/auth/google/callback?state=nope&code=guest@other.net');
+  assert.match(decodeURIComponent(again.location), /expired/);
+});
+
 test('admin sets up settings, a writer, a client and an AM', async () => {
   const s = await admin.call('POST', '/api/settings', { assign: { content: [701], links: [702], owner: [701], qc: { English: { mon: [703] } } } });
   assert.equal(s.status, 200);
@@ -95,21 +144,29 @@ test('admin sets up settings, a writer, a client and an AM', async () => {
   assert.equal(w.status, 200, JSON.stringify(w.data));
   const u = await admin.call('POST', '/api/users', { name: 'Jordan Lee', email: 'jordan@example.com', role: 'am', clickupUserId: 601 });
   assert.equal(u.status, 200);
-  assert.match(u.data.password, /^[a-z0-9]{4}(-[a-z0-9]{4}){3}$/);
+  assert.equal(u.data.password, undefined);
+  assert.equal(u.data.allowed, true);
   const c = await admin.call('POST', '/api/clients', { name: 'Lotus Spa Bangkok', guidelineUrl: 'https://docs.example.com/lotus', language: 'English', usualWriterId: w.data.writer.id, amUserId: u.data.user.id });
   assert.equal(c.status, 200, JSON.stringify(c.data));
   const bad = await admin.call('POST', '/api/clients', { name: 'X', guidelineUrl: 'javascript:alert(1)' });
   assert.equal(bad.status, 422);
 
-  // The AM must change the one-time password before using the app.
-  assert.equal((await am.login('jordan@example.com', u.data.password)).data.mustChangePassword, true);
-  assert.equal((await am.call('GET', '/api/state')).status, 403);
-  assert.equal((await am.call('POST', '/api/me/password', { current: u.data.password, next: 'jordan-password-2' })).status, 200);
+  // People added ahead sign in with Google and keep their ClickUp link; no password involved.
+  assert.equal((await am.login('jordan@example.com', '')).status, 401);
+  assert.equal((await am.google('jordan@example.com')).location, '/');
+  const me = (await am.call('GET', '/api/me')).data;
+  assert.equal(me.name, 'Jordan Lee');
+  assert.equal(me.role, 'am');
   assert.equal((await am.call('GET', '/api/state')).status, 200);
 
   const v = await admin.call('POST', '/api/users', { name: 'Nic', email: 'nic@example.com', role: 'viewer' });
-  await viewer.login('nic@example.com', v.data.password);
-  await viewer.call('POST', '/api/me/password', { current: v.data.password, next: 'viewer-password-3' });
+  assert.equal(v.status, 200);
+  await viewer.google('nic@example.com');
+  assert.equal((await viewer.call('GET', '/api/me')).data.role, 'viewer');
+  // Asking for admin in People does not make someone an admin; Access control does.
+  const promote = await admin.call('POST', '/api/users', { id: v.data.user.id, name: 'Nic', email: 'nic@example.com', role: 'admin' });
+  assert.equal(promote.data.user.role, 'am');
+  await admin.call('POST', '/api/users', { id: v.data.user.id, name: 'Nic', email: 'nic@example.com', role: 'viewer' });
 });
 
 test('an AM request becomes a ClickUp task with 11 chained steps', async () => {
@@ -251,4 +308,17 @@ test('changing the writer moves the revision step to the new writer and updates 
   assert.equal(main.cf['f-writer'], 0); // Ava Reed
   assert.equal(main.cf['f-rate'], 0);
   assert.equal(main.cf['f-cost'], 0);
+});
+
+test('taking someone off the access list signs them out at once', async () => {
+  const before = await admin.call('GET', '/api/access');
+  const keep = before.data.access;
+  await admin.call('POST', '/api/access', { ...keep, allowedDomains: [], allowedEmails: ['jordan@example.com'] });
+  assert.equal((await viewer.call('GET', '/api/state')).status, 401); // nic@example.com no longer allowed
+  assert.equal((await am.call('GET', '/api/me')).status, 200); // jordan is allowed by email
+  // Adding an AM to the admin accounts makes them an admin on their next request.
+  await admin.call('POST', '/api/access', { ...keep, adminEmails: ['admin@example.com', 'jordan@example.com'] });
+  assert.equal((await am.call('GET', '/api/me')).data.role, 'admin');
+  await admin.call('POST', '/api/access', keep);
+  assert.equal((await am.call('GET', '/api/me')).data.role, 'am');
 });

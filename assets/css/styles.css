@@ -309,7 +309,7 @@ main > .table-note { padding: 0; }
 .search { flex: 1 1 240px; }
 .search input { width: 100%; }
 
-input[type="text"], input[type="email"], input[type="url"], input[type="number"], input[type="date"], input[type="search"], select, textarea {
+input[type="text"], input[type="password"], input[type="email"], input[type="url"], input[type="number"], input[type="date"], input[type="search"], select, textarea {
   min-height: 38px; padding: 7px 10px;
   border: 1px solid var(--line-strong); border-radius: 0; background: var(--surface);
   font-size: 14px; max-width: 100%;
@@ -663,3 +663,19 @@ legend { padding: 0; margin-bottom: 6px; }
 .strip--static .strip__item:hover { background: none; }
 .secret { padding: 12px; background: var(--page); font-size: 20px; letter-spacing: .04em; user-select: all; }
 select[multiple] { min-height: 110px; }
+a.gbtn { text-decoration: none; color: inherit; }
+.signin__password { border-top: 1px solid var(--line); padding-top: 12px; }
+.signin__password summary { cursor: pointer; font-weight: 600; color: var(--muted); margin-bottom: 12px; }
+.signin__password[open] summary { color: var(--ink); }
+.tags { display: flex; flex-direction: column; gap: 8px; }
+.tags__list { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: 0; padding: 0; }
+.tags__item { display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px 4px 10px; background: var(--page); border: 1px solid var(--line-strong); font-size: 13px; }
+.tags__item button { border: 0; background: none; cursor: pointer; padding: 0 4px; font-size: 15px; line-height: 1; color: var(--muted); }
+.tags__item button:hover { color: var(--red); }
+.tags__item.is-locked { background: var(--surface); }
+.tags__add { display: flex; gap: 6px; }
+.tags__add input { flex: 1; }
+.access-grid { display: flex; flex-direction: column; gap: 20px; }
+.code-line { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; background: var(--page); padding: 6px 8px; word-break: break-all; user-select: all; }
+form.panel[data-form="access"], form.panel[data-form="google"] { padding: 0 20px 20px; }
+form.panel[data-form="access"] .panel__head, form.panel[data-form="google"] .panel__head { padding-left: 0; padding-right: 0; }

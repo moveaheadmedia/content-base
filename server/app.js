@@ -4,10 +4,11 @@ import { createReadStream, statSync } from 'node:fs';
 import { extname, join, normalize, sep } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import {
-  clearCookie, createLoginLimiter, generatePassword, hashPassword, newSessionToken, passwordProblem,
+  clearCookie, createLoginLimiter, hashPassword, newSessionToken, passwordProblem,
   readCookie, SESSION_DAYS, sessionCookie, sessionId, verifyPassword,
 } from './auth.js';
 import { isISODate } from './time.js';
+import { cleanAccess, DEFAULT_ALLOWED_DOMAINS, evaluateAccess, googleAuthUrl, googleExchange, newOauthState, normalizeEmail } from './access.js';
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -34,8 +35,10 @@ const WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri'];
 const ROLES = ['admin', 'am', 'viewer'];
 const TIME_OFF_REASONS = ['Leave', 'Sick', 'Other'];
 
-export function createApp({ config, db, service, log = console.log }) {
-  const limiter = createLoginLimiter();
+export function createApp({ config, db, service, log = console.log, googleFetch = globalThis.fetch }) {
+  // Behind the apps-devs front door every visitor has the same address, so the per-address
+  // limit is only a backstop; the per-email limit does the real work.
+  const limiter = createLoginLimiter({ perIp: 200 });
   const root = config.webRoot;
   const secure = config.secureCookies;
 
@@ -71,6 +74,36 @@ export function createApp({ config, db, service, log = console.log }) {
   const clientIp = req => (config.trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',').map(s => s.trim()).filter(Boolean).pop() : '') || req.socket.remoteAddress || '';
   const DUMMY_HASH = hashPassword('not-a-real-password');
 
+  // ---- access control (Settings → Access control) ------------------------------------------------
+  function accessRules() {
+    const saved = db.getSetting('access', null);
+    if (saved) return saved;
+    return { allowedDomains: DEFAULT_ALLOWED_DOMAINS, allowedEmails: [], adminEmails: [config.bootstrapAdmin.email].map(normalizeEmail).filter(Boolean) };
+  }
+  // The role a person has right now: Admin accounts are admins; anyone else allowed is an AM,
+  // or view-only when the People tab says so. Not allowed any more: no role (signed out).
+  function effectiveRole(user) {
+    const a = evaluateAccess(user.email, accessRules());
+    if (!a.allowed) return null;
+    if (a.isAdmin) return 'admin';
+    return user.role === 'admin' ? 'am' : user.role;
+  }
+  function googleSettings() {
+    if (config.googleClientId && config.googleClientSecret) return { clientId: config.googleClientId, clientSecret: config.googleClientSecret, fromEnv: true };
+    const g = db.getSetting('google', null) || {};
+    return { clientId: g.clientId || '', clientSecret: g.clientSecret || '', fromEnv: false };
+  }
+  const redirectUri = () => `${String(config.appUrl || '').replace(/\/$/, '')}/api/auth/google/callback`;
+  const googleReady = () => { const g = googleSettings(); return Boolean(g.clientId && g.clientSecret && config.appUrl); };
+
+  function startSession(res, user) {
+    const token = newSessionToken();
+    db.addSession(sessionId(token), user.id, Date.now() + SESSION_DAYS * 86400000);
+    db.touchLogin(user.id);
+    db.pruneSessions();
+    res.setHeader('Set-Cookie', sessionCookie(token, { secure }));
+  }
+
   function currentUser(req) {
     const token = readCookie(req.headers.cookie);
     if (!token) return null;
@@ -79,9 +112,12 @@ export function createApp({ config, db, service, log = console.log }) {
     if (!s) return null;
     const user = db.userById(s.user_id);
     if (!user || !user.active) return null;
+    const role = effectiveRole(user);
+    if (!role) { db.dropSession(sid); return null; }
+    if (role !== user.role) db.setRole(user.id, role);
     // Sliding expiry: extend once a day at most.
     if (s.expires_at - Date.now() < (SESSION_DAYS - 1) * 86400000) db.extendSession(sid, Date.now() + SESSION_DAYS * 86400000);
-    return { ...user, sid };
+    return { ...user, role, sid };
   }
 
   const need = (user, ...roles) => {
@@ -126,7 +162,7 @@ export function createApp({ config, db, service, log = console.log }) {
     const wf = await service.workflowSteps().catch(() => ({ steps: [] }));
     const sync = service.status;
     const base = {
-      me: { id: user.id, name: user.name, email: user.email, role: user.role, amOption: user.amOption, mustChangePassword: user.mustChangePassword },
+      me: { id: user.id, name: user.name, email: user.email, role: user.role, amOption: user.amOption, mustChangePassword: user.mustChangePassword, hasPassword: db.hasPassword(user.id) },
       appName: s.appName,
       today: service.today(),
       timezone: config.timezone,
@@ -235,13 +271,51 @@ export function createApp({ config, db, service, log = console.log }) {
       limiter.fail(email, ip);
       throw new HttpError(401, 'That email and password don’t match.');
     }
+    if (!effectiveRole(u)) throw new HttpError(403, 'This account is not on the access list any more. Ask a Content Team Admin.');
     limiter.clear(email);
-    const token = newSessionToken();
-    db.addSession(sessionId(token), u.id, Date.now() + SESSION_DAYS * 86400000);
-    db.touchLogin(u.id);
-    db.pruneSessions();
-    res.setHeader('Set-Cookie', sessionCookie(token, { secure }));
+    startSession(res, u);
     return { ok: true, mustChangePassword: u.mustChangePassword };
+  });
+
+  // Google sign-in: /api/auth/google/start sends the browser to Google, which comes back to /callback.
+  route('GET', '/api/auth/options', async () => ({ google: googleReady() }));
+
+  route('GET', '/api/auth/google/start', async () => {
+    if (!googleReady()) return { __redirect: '/#/signin?error=' + encodeURIComponent('Google sign-in is not set up yet. Use the password sign-in.') };
+    const g = googleSettings();
+    const s = newOauthState();
+    db.addOauthState(s.state, s.verifier, s.nonce);
+    return { __redirect: googleAuthUrl({ clientId: g.clientId, redirectUri: redirectUri(), ...s }) };
+  });
+
+  route('GET', '/api/auth/google/callback', async ({ query, res }) => {
+    const back = msg => ({ __redirect: '/#/signin?error=' + encodeURIComponent(msg) });
+    if (query.get('error')) return back(query.get('error') === 'access_denied' ? 'Google sign-in was cancelled.' : `Google said: ${query.get('error')}`);
+    const st = db.takeOauthState(query.get('state'));
+    if (!st) return back('That sign-in link has expired. Try again.');
+    const g = googleSettings();
+    let who;
+    try {
+      who = await googleExchange({ code: String(query.get('code') || ''), verifier: st.verifier, nonce: st.nonce, clientId: g.clientId, clientSecret: g.clientSecret, redirectUri: redirectUri(), fetchImpl: googleFetch });
+    } catch (error) {
+      log(`Google sign-in failed: ${error.message}`);
+      return back(error.message);
+    }
+    const access = evaluateAccess(who.email, accessRules());
+    if (!access.allowed) {
+      db.log({ action: 'refused sign-in', entity: 'user', note: who.email });
+      return back(`${who.email} is not allowed to use Content Base. Ask a Content Team Admin to add you.`);
+    }
+    let u = db.userByEmail(who.email);
+    if (!u) {
+      u = db.addUser({ email: who.email, name: who.name || who.email, role: access.isAdmin ? 'admin' : 'am', passwordHash: '' });
+      db.log({ userId: u.id, action: 'first sign-in', entity: 'user', entityId: u.id, note: `${u.name} (${u.role})` });
+    }
+    if (!u.active) return back('Your access to Content Base has been turned off. Ask a Content Team Admin.');
+    const role = effectiveRole(u);
+    if (role !== u.role) db.setRole(u.id, role);
+    startSession(res, u);
+    return { __redirect: '/' };
   });
 
   route('POST', '/api/logout', async ({ user, res }) => {
@@ -252,7 +326,7 @@ export function createApp({ config, db, service, log = console.log }) {
 
   route('GET', '/api/me', async ({ user }) => {
     need(user);
-    return { id: user.id, name: user.name, email: user.email, role: user.role, mustChangePassword: user.mustChangePassword };
+    return { id: user.id, name: user.name, email: user.email, role: user.role, mustChangePassword: user.mustChangePassword, hasPassword: db.hasPassword(user.id) };
   });
 
   route('POST', '/api/me/password', async ({ user, body }) => {
@@ -370,26 +444,51 @@ export function createApp({ config, db, service, log = console.log }) {
       const existing = db.userById(Number(body.id));
       if (!existing) throw new HttpError(404, 'That person no longer exists.');
       const next = userFrom(body, existing);
-      if (existing.id === user.id && (next.role !== 'admin' || !next.active)) fail(['You cannot remove your own admin access.']);
+      if (existing.id === user.id && !next.active) fail(['You cannot turn off your own access.']);
+      // Admin comes from Access control → Admin accounts; here only AM or view only.
+      next.role = evaluateAccess(next.email, accessRules()).isAdmin ? 'admin' : (next.role === 'viewer' ? 'viewer' : 'am');
       const u = db.updateUser(existing.id, next);
       db.log({ userId: user.id, action: 'updated', entity: 'user', entityId: u.id, note: `${u.name} (${u.role}${u.active ? '' : ', no access'})` });
       return { user: u };
     }
+    // Added ahead of their first Google sign-in, so their ClickUp account can be linked now.
     const next = userFrom(body);
-    const password = generatePassword();
-    const u = db.addUser({ ...next, passwordHash: hashPassword(password), mustChangePassword: true });
+    next.role = evaluateAccess(next.email, accessRules()).isAdmin ? 'admin' : (next.role === 'viewer' ? 'viewer' : 'am');
+    const u = db.addUser({ ...next, passwordHash: '' });
     db.log({ userId: user.id, action: 'added', entity: 'user', entityId: u.id, note: `${u.name} (${u.role})` });
-    return { user: u, password };
+    const allowed = evaluateAccess(u.email, accessRules()).allowed;
+    return { user: u, allowed };
   });
-  route('POST', '/api/users/:id/reset-password', async ({ user, params }) => {
+
+  // Access control and Google sign-in (Settings)
+  route('GET', '/api/access', async ({ user }) => {
     need(user, 'admin');
-    const u = db.userById(Number(params.id));
-    if (!u) throw new HttpError(404, 'That person no longer exists.');
-    const password = generatePassword();
-    db.setPassword(u.id, hashPassword(password), { mustChange: true });
-    db.dropSessionsOf(u.id);
-    db.log({ userId: user.id, action: 'reset password', entity: 'user', entityId: u.id, note: u.name });
-    return { password };
+    const g = googleSettings();
+    return {
+      access: accessRules(),
+      google: { clientId: g.clientId, hasSecret: Boolean(g.clientSecret), fromEnv: g.fromEnv, redirectUri: redirectUri(), origin: String(config.appUrl || '').replace(/\/$/, ''), ready: googleReady() },
+      me: user.email,
+    };
+  });
+  route('POST', '/api/access', async ({ user, body }) => {
+    need(user, 'admin');
+    const { problems, access } = cleanAccess(body);
+    if (!access.adminEmails.includes(normalizeEmail(user.email))) problems.push('You cannot remove your own admin account.');
+    if (problems.length) fail(problems);
+    db.setSetting('access', access);
+    db.log({ userId: user.id, action: 'changed access control', entity: 'settings', note: `${access.allowedDomains.length} domains, ${access.allowedEmails.length} emails, ${access.adminEmails.length} admins` });
+    return { access };
+  });
+  route('POST', '/api/google', async ({ user, body }) => {
+    need(user, 'admin');
+    if (googleSettings().fromEnv) fail(['Google sign-in is set on the server (environment variables) and cannot be changed here.']);
+    const cur = db.getSetting('google', null) || {};
+    const clientId = text(body.clientId, 200);
+    if (clientId && !/^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/.test(clientId)) fail(['The client ID looks like 123456789-abc….apps.googleusercontent.com.']);
+    const clientSecret = body.clientSecret ? text(body.clientSecret, 200) : (body.clearSecret ? '' : cur.clientSecret || '');
+    db.setSetting('google', { clientId, clientSecret });
+    db.log({ userId: user.id, action: 'changed Google sign-in', entity: 'settings', note: clientId ? 'client set' : 'turned off' });
+    return { ok: true, ready: googleReady() };
   });
 
   // Settings and the ClickUp list set-up
@@ -509,6 +608,11 @@ export function createApp({ config, db, service, log = console.log }) {
       const body = req.method === 'POST' ? await readJson(req) : {};
       const user = currentUser(req);
       const out = await r.handler({ req, res, body, params, user, query: url.searchParams });
+      if (out && out.__redirect) {
+        res.writeHead(302, { Location: out.__redirect, 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
       send(req, res, 200, out);
     } catch (error) {
       const status = error instanceof HttpError ? error.status : (error.status === 401 || error.status === 403 ? 502 : 500);

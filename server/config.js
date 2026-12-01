@@ -20,6 +20,9 @@ export function loadConfig(env = globalThis.process.env) {
     clickupTemplateTaskId: env.CLICKUP_TEMPLATE_TASK_ID || '',
     clickupTeamId: env.CLICKUP_TEAM_ID || '',
     fakeClickUp: env.CLICKUP_FAKE === '1',
+    // Optional: Google sign-in from the environment (otherwise set in Settings → Access control).
+    googleClientId: env.GOOGLE_CLIENT_ID || '',
+    googleClientSecret: env.GOOGLE_CLIENT_SECRET || '',
     // Secure cookies unless the app is plainly served over http (local development).
     secureCookies: env.COOKIE_SECURE ? env.COOKIE_SECURE !== 'false' : !appUrl.startsWith('http://'),
     trustProxy: env.TRUST_PROXY !== 'false',

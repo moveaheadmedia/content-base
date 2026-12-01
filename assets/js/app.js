@@ -78,7 +78,7 @@ function drawShell(me) {
             <span class="me__text"><strong>${esc(me.name)}</strong><span>${esc(ROLE_LABELS[me.role])}</span></span>
           </div>
           <div class="sidebar__btns">
-            <button class="btn btn--small" type="button" data-shell="password">Password</button>
+            ${me.hasPassword ? '<button class="btn btn--small" type="button" data-shell="password">Password</button>' : ''}
             <button class="btn btn--small" type="button" data-shell="signout">Sign out</button>
           </div>
         </div>
@@ -189,7 +189,7 @@ async function boot() {
       shellFor = null;
       if (error.status === 401) {
         document.title = 'Sign in | Content Base';
-        renderSignIn({ el: app, signedIn: () => { loading = null; boot(); } });
+        await renderSignIn({ el: app, signedIn: () => { loading = null; boot(); } });
         return;
       }
       app.innerHTML = `<div class="fatal"><h1>Content Base couldn’t start</h1><p>${esc(error.message)}</p><button class="btn" type="button" data-shell="reload">Try again</button></div>`;

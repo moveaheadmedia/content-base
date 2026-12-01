@@ -88,6 +88,12 @@ CREATE TABLE IF NOT EXISTS history (
   entity_id TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS oauth_states (
+  state TEXT PRIMARY KEY,
+  verifier TEXT NOT NULL,
+  nonce TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS ck_tasks (
   id TEXT PRIMARY KEY,
   parent TEXT,
@@ -184,6 +190,17 @@ function wrap(db) {
       run('UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?', hash, mustChange ? 1 : 0, id);
     },
     touchLogin: id => run('UPDATE users SET last_login_at = ? WHERE id = ?', nowISO(), id),
+    setRole: (id, role) => run('UPDATE users SET role = ? WHERE id = ?', role, id),
+    hasPassword: id => Boolean(one("SELECT 1 AS x FROM users WHERE id = ? AND password_hash != ''", id)),
+    addOauthState: (state, verifier, nonce) => {
+      run('DELETE FROM oauth_states WHERE created_at < ?', Date.now() - 15 * 60000);
+      run('INSERT INTO oauth_states (state, verifier, nonce, created_at) VALUES (?, ?, ?, ?)', state, verifier, nonce, Date.now());
+    },
+    takeOauthState: state => {
+      const r = one('SELECT * FROM oauth_states WHERE state = ? AND created_at > ?', String(state || ''), Date.now() - 10 * 60000);
+      run('DELETE FROM oauth_states WHERE state = ?', String(state || ''));
+      return r || null;
+    },
     addSession: (id, userId, expiresAt) => run('INSERT INTO sessions (id, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)', id, userId, Date.now(), expiresAt),
     session: id => one('SELECT * FROM sessions WHERE id = ? AND expires_at > ?', id, Date.now()),
     extendSession: (id, expiresAt) => run('UPDATE sessions SET expires_at = ? WHERE id = ?', expiresAt, id),

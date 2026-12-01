@@ -6,10 +6,11 @@ import { ROLE_LABELS, WEEKDAYS } from '../config.js';
 import { formatStamp } from '../dates.js';
 import { esc, formData, on, openDrawer, options, toast } from '../ui.js';
 
-let tab = 'clickup';
+let tab = 'access';
 let setup = null;
 
 const TABS = [
+  { key: 'access', label: 'Access control' },
   { key: 'clickup', label: 'ClickUp and workflow' },
   { key: 'assign', label: 'Who gets each step' },
   { key: 'people', label: 'People' },
@@ -35,10 +36,106 @@ async function load(ctx, force) {
     box.innerHTML = `<section class="panel"><p class="warn">${esc(e.message)}</p></section>`;
     return;
   }
-  ({ clickup: drawClickUp, assign: drawAssign, people: drawPeople, general: drawGeneral, activity: drawActivity })[tab](ctx, box);
+  ({ access: drawAccess, clickup: drawClickUp, assign: drawAssign, people: drawPeople, general: drawGeneral, activity: drawActivity })[tab](ctx, box);
 }
 
 const memberOptions = (selected = []) => (setup.members || []).map(m => `<option value="${m.id}"${selected.map(Number).includes(m.id) ? ' selected' : ''}>${esc(m.name)}${m.guest ? ' (guest)' : ''}</option>`).join('');
+
+// ---- Access control and Google sign-in (like the CM page) ---------------------------------------
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const DOMAIN_RE = /^(?!-)[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+
+// A list of chips with an input to add more. `locked` values cannot be removed.
+function tagInput({ name, label, hint, placeholder, values, validate, locked = [] }) {
+  return `
+    <div class="tags" data-tags="${esc(name)}">
+      <span class="field__label">${esc(label)}</span>
+      ${hint ? `<span class="field__hint">${esc(hint)}</span>` : ''}
+      <ul class="tags__list">${values.map(v => tagItem(v, locked.includes(v))).join('')}</ul>
+      <div class="tags__add">
+        <input type="text" placeholder="${esc(placeholder)}" aria-label="${esc(`Add to ${label}`)}" data-validate="${esc(validate)}">
+        <button type="button" class="btn btn--small" data-add>Add</button>
+      </div>
+      <p class="form-error" role="alert" hidden></p>
+    </div>`;
+}
+const tagItem = (v, locked) => `<li class="tags__item${locked ? ' is-locked' : ''}" data-value="${esc(v)}"><span>${esc(v)}</span>${locked ? '<span class="field__hint">you</span>' : `<button type="button" data-remove aria-label="Remove ${esc(v)}">×</button>`}</li>`;
+const tagValues = (box, name) => [...box.querySelectorAll(`[data-tags="${name}"] .tags__item`)].map(li => li.dataset.value);
+
+async function drawAccess(ctx, box) {
+  box.innerHTML = '<section class="panel"><p class="muted">Loading…</p></section>';
+  let data;
+  try { data = await get('/api/access'); } catch (e) { box.innerHTML = `<section class="panel"><p class="warn">${esc(e.message)}</p></section>`; return; }
+  const { access, google, me } = data;
+  box.innerHTML = `
+    <form class="panel" data-form="access" novalidate>
+      <div class="panel__head"><div><h2>Access control</h2><p class="muted">Who can sign in with Google, and who are the Content Team Admins.</p></div></div>
+      <div class="access-grid">
+        ${tagInput({ name: 'allowedDomains', label: 'Allowed email domains', hint: 'Anyone with a Google account on these domains can sign in (as an AM).', placeholder: 'example.com', values: access.allowedDomains, validate: 'domain' })}
+        ${tagInput({ name: 'allowedEmails', label: 'Allowed emails', hint: 'Specific accounts outside the domains above.', placeholder: 'person@example.com', values: access.allowedEmails, validate: 'email' })}
+        ${tagInput({ name: 'adminEmails', label: 'Admin accounts', hint: 'Content Team Admins: the whole dashboard and these settings. Admins are always allowed to sign in.', placeholder: 'admin@moveaheadmedia.com', values: access.adminEmails, validate: 'email', locked: [me] })}
+      </div>
+      <p class="form-error" role="alert" hidden></p>
+      <div class="form-actions"><button type="submit" class="btn btn--primary">Save access</button></div>
+      <p class="field__hint">Taking someone off these lists signs them out straight away.</p>
+    </form>
+
+    <form class="panel form-grid" data-form="google" novalidate>
+      <div class="panel__head field--wide"><div><h2>Google sign-in</h2><p class="muted">OAuth client from Google Cloud Console (APIs &amp; Services → Credentials → OAuth client ID, type Web application).</p></div>
+        <span class="${google.ready ? 'stage stage--done' : 'stage stage--new'}">${google.ready ? 'On' : 'Not set up'}</span></div>
+      ${google.fromEnv ? '<p class="note field--wide">Set on the server (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET), so it cannot be changed here.</p>' : ''}
+      <div class="field field--wide"><span class="field__label">Authorised redirect URI (add this to the OAuth client)</span><p class="code-line">${esc(google.redirectUri)}</p></div>
+      <div class="field field--wide"><span class="field__label">Authorised JavaScript origin</span><p class="code-line">${esc(google.origin)}</p></div>
+      <label class="field field--wide"><span class="field__label">Client ID</span><input type="text" name="clientId" value="${esc(google.clientId)}" placeholder="123456789-abc.apps.googleusercontent.com" ${google.fromEnv ? 'disabled' : ''}></label>
+      <label class="field field--wide"><span class="field__label">Client secret</span><input type="password" name="clientSecret" autocomplete="off" placeholder="${google.hasSecret ? 'Saved. Type a new one to replace it.' : 'GOCSPX-…'}" ${google.fromEnv ? 'disabled' : ''}>
+        <span class="field__hint">Kept on the server; never shown again.</span></label>
+      <p class="form-error field--wide" role="alert" hidden></p>
+      ${google.fromEnv ? '' : '<div class="form-actions field--wide"><button type="submit" class="btn btn--primary">Save Google sign-in</button></div>'}
+    </form>`;
+
+  const addTag = tags => {
+    const input = tags.querySelector('input');
+    const err = tags.querySelector('.form-error');
+    const kind = input.dataset.validate;
+    const raw = input.value.trim().toLowerCase().replace(kind === 'domain' ? /^@/ : /^$/, '');
+    if (!raw) return;
+    const ok = kind === 'domain' ? DOMAIN_RE.test(raw) : EMAIL_RE.test(raw);
+    if (!ok) { err.textContent = kind === 'domain' ? 'That is not a domain (example.com).' : 'That is not an email address.'; err.hidden = false; return; }
+    err.hidden = true;
+    const list = tags.querySelector('.tags__list');
+    if (![...list.children].some(li => li.dataset.value === raw)) list.insertAdjacentHTML('beforeend', tagItem(raw, false));
+    input.value = '';
+    input.focus();
+  };
+  on(box, 'click', '[data-add]', (e, btn) => addTag(btn.closest('.tags')));
+  on(box, 'keydown', '.tags__add input', (e, input) => { if (e.key === 'Enter') { e.preventDefault(); addTag(input.closest('.tags')); } });
+  on(box, 'click', '[data-remove]', (e, btn) => btn.closest('.tags__item').remove());
+
+  box.querySelector('[data-form="access"]').addEventListener('submit', async event => {
+    event.preventDefault();
+    const form = event.target;
+    const error = form.querySelector(':scope > .form-error');
+    // Anything typed but not added yet counts too.
+    form.querySelectorAll('.tags').forEach(t => { if (t.querySelector('input').value.trim()) addTag(t); });
+    try {
+      await post('/api/access', { allowedDomains: tagValues(box, 'allowedDomains'), allowedEmails: tagValues(box, 'allowedEmails'), adminEmails: tagValues(box, 'adminEmails') });
+      error.hidden = true;
+      toast('Access saved.');
+      await ctx.store.load();
+    } catch (e) { error.textContent = e.message; error.hidden = false; }
+  });
+  box.querySelector('[data-form="google"]').addEventListener('submit', async event => {
+    event.preventDefault();
+    const form = event.target;
+    const error = form.querySelector('.form-error');
+    try {
+      const r = await post('/api/google', { clientId: form.elements.clientId.value.trim(), clientSecret: form.elements.clientSecret.value.trim() });
+      toast(r.ready ? 'Saved. Google sign-in is on: try it in a private window before signing out.' : 'Saved. Google sign-in needs both the client ID and the secret.');
+      drawAccess(ctx, box);
+    } catch (e) { error.textContent = e.message; error.hidden = false; }
+  });
+}
 
 // ---- ClickUp and workflow ------------------------------------------------------------------------
 
@@ -184,30 +281,13 @@ function drawPeople(ctx, box) {
           <td>${esc(setup.members.find(m => m.id === u.clickupUserId)?.name || (u.clickupUserId ? `#${u.clickupUserId}` : ''))}</td>
           <td>${u.role === 'am' ? esc(u.amOption || u.name) : ''}</td>
           <td class="t-date">${u.lastLoginAt ? esc(formatStamp(u.lastLoginAt)) : '<span class="muted">Never</span>'}</td>
-          <td class="t-actions"><button type="button" class="btn btn--small" data-edit="${u.id}">Edit</button> <button type="button" class="btn btn--small" data-reset="${u.id}">New password</button></td>
+          <td class="t-actions"><button type="button" class="btn btn--small" data-edit="${u.id}">Edit</button></td>
         </tr>`).join('')}</tbody>
       </table></div>
-      <p class="table-note">Content Team Admins use the whole dashboard. AMs only see the request form and their own requests. View-only people see the dashboard and reports. Writers don’t sign in here: they work in ClickUp.</p>
+      <p class="table-note">People appear here after their first Google sign-in, or add them ahead to link their ClickUp account. Who may sign in, and who is an admin, is set under Access control. Admins use the whole dashboard; everyone else is an AM (request form and their own requests) unless made view only here (dashboard and reports, no changes). Writers don’t sign in: they work in ClickUp.</p>
     </section>`;
   on(box, 'click', '[data-act="add"]', () => openPerson(ctx, null));
   on(box, 'click', '[data-edit]', (e, btn) => openPerson(ctx, Number(btn.dataset.edit)));
-  on(box, 'click', '[data-reset]', async (e, btn) => {
-    const u = ctx.store.user(btn.dataset.reset);
-    if (!confirm(`Make a new one-time password for ${u.name}? Their current password stops working.`)) return;
-    try {
-      const { password } = await post(`/api/users/${u.id}/reset-password`);
-      showPassword(u.name, password);
-    } catch (err) { toast(err.message); }
-  });
-}
-
-function showPassword(name, password) {
-  openDrawer({
-    label: 'One-time password', title: `For ${name}`,
-    body: `<p>Give ${esc(name)} this password in person or in a private message. They choose their own when they first sign in. It is shown only once.</p>
-      <p class="secret"><code>${esc(password)}</code></p>
-      <p class="field__hint">Sign-in page: ${esc(location.origin)}</p>`,
-  });
 }
 
 function openPerson(ctx, id) {
@@ -217,12 +297,14 @@ function openPerson(ctx, id) {
     <form class="form-grid" novalidate>
       <label class="field"><span class="field__label">Name</span><input type="text" name="name" value="${esc(u.name)}" required></label>
       <label class="field"><span class="field__label">Email</span><input type="email" name="email" value="${esc(u.email || '')}" required></label>
-      <label class="field"><span class="field__label">Role</span><select name="role" ${isMe ? 'disabled' : ''}>${options(Object.entries(ROLE_LABELS).map(([value, label]) => ({ value, label })), u.role)}</select></label>
+      <label class="field"><span class="field__label">Role</span>${u.role === 'admin'
+        ? '<p>Content Team Admin <span class="field__hint">(from Access control → Admin accounts)</span></p><input type="hidden" name="role" value="admin">'
+        : `<select name="role">${options([{ value: 'am', label: ROLE_LABELS.am }, { value: 'viewer', label: ROLE_LABELS.viewer }], u.role)}</select>`}</label>
       <label class="field"><span class="field__label">ClickUp account</span><select name="clickupUserId"><option value="">Not linked</option>${memberOptions(u.clickupUserId ? [u.clickupUserId] : [])}</select><span class="field__hint">AMs: their AM steps are assigned to this account.</span></label>
       <label class="field field--wide"><span class="field__label">Name in ClickUp’s Account Manager field</span><input type="text" name="amOption" value="${esc(u.amOption)}" placeholder="${esc(u.name || 'Same as the name')}"><span class="field__hint">AMs only. Leave empty when it is the same as the name.</span></label>
       ${isMe ? '' : `<span class="check field--wide"><input type="checkbox" name="active" ${u.active ? 'checked' : ''}> Can sign in</span>`}
       <p class="form-error field--wide" role="alert" hidden></p>
-      <div class="form-actions field--wide"><button type="submit" class="btn btn--primary">${id ? 'Save' : 'Add and make a one-time password'}</button></div>
+      <div class="form-actions field--wide"><button type="submit" class="btn btn--primary">${id ? 'Save' : 'Add'}</button></div>
     </form>`;
   const panel = openDrawer({ label: id ? 'Person' : 'New person', title: id ? u.name : 'Add a person', body });
   const form = panel.querySelector('form');
@@ -230,10 +312,9 @@ function openPerson(ctx, id) {
     event.preventDefault();
     const d = formData(form);
     try {
-      const r = await post('/api/users', { id: id || undefined, ...d, role: isMe ? u.role : d.role, active: isMe ? true : d.active, clickupUserId: d.clickupUserId || null });
+      const r = await post('/api/users', { id: id || undefined, ...d, active: isMe ? true : d.active, clickupUserId: d.clickupUserId || null });
       await ctx.store.load();
-      if (r.password) showPassword(r.user.name, r.password);
-      else toast(`Saved ${r.user.name}.`);
+      toast(id ? `Saved ${r.user.name}.` : (r.allowed ? `Added ${r.user.name}. They can sign in with Google now.` : `Added ${r.user.name}, but their email is not on the access list yet: add it under Access control.`));
       tab = 'people';
       const bodyBox = ctx.el.querySelector('#tab-body');
       if (bodyBox) drawPeople(ctx, bodyBox);
