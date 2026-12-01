@@ -1,162 +1,190 @@
 # Content Base
 
-Content Base is the Move Ahead Media content team's workflow tool. It's one web page where:
-- the team books, tracks and schedules content
-- writers see and submit their own work
+Content Base is how the Move Ahead Media content team books, schedules and tracks content.
+It is the agreed mix of **ClickUp for the work** and **a small dashboard for the Content Team Admin**:
 
-It replaces the separate monthly sheet each writer has today.
+- **Account Managers** fill in one form (Request content). It creates the piece in ClickUp:
+  a main task with the booking fields, plus one subtask per workflow step, each step waiting on
+  the one before. It copies the approved template task (`86bcf3f2f`).
+- **The Content Team Admin** works in this dashboard: new requests to schedule, each writer's
+  calendar and capacity, time off and holidays, reports, and settings. Scheduling a piece picks
+  the writer and the dates, and the dashboard writes them into ClickUp.
+- **Everyone else works in ClickUp**: writers (as guests), the Links team, content QC, and AMs for
+  their review and client steps. ClickUp's own notifications tell each person when it is their turn.
 
-- **Live link (once GitHub Pages is switched on):** https://moveaheadmedia.github.io/content-base/
-- **Full plan:** the team doc *Content Base Tool Plan*
+```
+AM ──form──▶ Content Base ──API──▶ ClickUp task + 11 steps ──▶ content team notified (review step)
+                 ▲                                                    │
+Content Team Admin: choose writer + dates ──API──▶ writer step assigned, later steps dated and assigned
+                 │
+         reports, writer calendar, time off  ◀── read back from the ClickUp list
+```
 
-> **Right now this is the practice version.** Everything in it is made-up, and the "Sign in with Google" button isn't switched on yet. Both arrive in round 2.
-
----
-
-## Where we are
-
-| Round | What it brings | Status |
-|---|---|---|
-| 1. Practice version | All main screens, made-up data, due-date suggestions, practice sign-in for each role, the admin Settings page, and the Move Ahead Media look | **Built** |
-| 2. Go live | A new company Google Sheet to hold the real data, the Google script that guards it, and a working "Sign in with Google" | Next |
-| 3. Reshuffle and totals | Sick days, leave and urgent work move due dates automatically; ready-made Slack messages for AMs; monthly totals per writer | Later |
-| 4. Connections | Automatic Slack and ClickUp updates, emails to writers, and a move to Supabase if the sheet gets too slow | When needed |
+> The round 1 practice version (made-up data in the browser, GitHub Pages) is replaced by this
+> version. It needs the server below, so GitHub Pages can no longer host it.
 
 ---
 
 ## Who can do what
 
-| | Admin | Content team | Writer |
+| | Content Team Admin | Account Manager | View only (e.g. management) |
 |---|---|---|---|
-| See content | All | All | Only their own pieces |
-| Book content, change due dates, move stages | Yes | Yes | Only **Accept** and **Submit** |
-| See cost | Yes | Yes | No |
-| Add clients, time off and holidays | Yes | Yes | No (writers tell the team) |
-| Change writers and rates | Yes | View only | No |
-| Settings page, delete pieces | Yes | No | No |
+| Request content | Yes (for any AM) | Yes (for themself) | No |
+| See pieces | All | Only their own requests | All |
+| Schedule (writer and dates) | Yes | No | No |
+| Writers, clients, time off, holidays | Change | No | See |
+| Reports, cost | Yes | No | Yes |
+| Settings, people | Yes | No | No |
 
----
+Writers never sign in here. They see only the ClickUp steps assigned to them.
 
-## Trying the practice version
+**Signing in** works like the CM page: **Sign in with Google**, and **Settings → Access control** decides
+who gets in. It has three lists: *Allowed email domains* (anyone on these domains, by default
+moveaheadmedia.com, .com.au and .co.uk), *Allowed emails* (specific accounts outside those domains) and
+*Admin accounts* (the Content Team Admins; always allowed). Everyone else who is allowed is an AM, unless
+the People tab makes them view-only. Taking someone off the lists signs them out at once. The Google
+OAuth client ID and secret are entered under Access control too (or set as `GOOGLE_CLIENT_ID` /
+`GOOGLE_CLIENT_SECRET`); the page shows the redirect URI to add to the client in Google Cloud Console.
+A password sign-in exists only for accounts that have a password (the first admin from `ADMIN_PASSWORD`,
+or `node server/cli.js reset-password`), to get in before Google sign-in is set up.
 
-1. Open the link (or run it on your own computer; see *For developers*).
-2. Under **Practice sign-in**, choose who you want to be:
-   - **Sam Carter**: Admin
-   - **Mia Lopez**: Content team
-   - **Ava Reed, Leo Grant, Pim Suda**: writers
-3. To try a different role, click **Switch person** (bottom left).
+## The workflow in ClickUp
 
-### Learn the tool in 8 steps
+Each request gets the subtasks of the approved template task, in order, each blocked by the one before:
 
-These steps follow one piece of content through the whole process, the same way the team works today.
+| # | Team | Step | What Content Base does with it |
+|---|---|---|---|
+| 01 | AM | Book the content | Closed straight away: the form is the booking |
+| 02 | Content | Review the brief, choose the writer, set the dates | Assigned to the content team when the request arrives (their notification); closed when the admin schedules |
+| 03 | Writer | Write the content and submit it on this step | Assigned to the writer with start and due dates; the brief, guidelines and word count are written at the top |
+| 04 | Links | Format the document, post the final link | Dated and assigned to the Links team |
+| 05 | Content | QC, summary, hand over to the AM | Dated and assigned by the QC rota (language and weekday) |
+| 06 | AM | QC and send to the client | Dated and assigned to the piece's AM |
+| 07 | Client | Client reviews | Dated and assigned to the AM |
+| 08–11 | (if client feedback) | Revision loop | Dated; AM, content team and writer as above |
 
-| Step | Who | What to do |
-|---|---|---|
-| 1. Look around | Mia | Read the five numbers on the Dashboard. Check the **Writer week** (use **‹ Previous** to see who delivered what last week). Click **Overdue** to open that piece. |
-| 2. Book a piece | Mia | **Book content** → choose *Green Leaf Café* and type 1000 words. The tool picks the writer and suggests a due date. Click **Book content**. |
-| 3. Writer's side | Leo | **My work** → **Accept** the new piece, paste any `https://` link, then click **Submit**. |
-| 4. Check it | Mia | Open the piece → **Move to Formatting** → **QC** → tick *Summary added* and set *QC by* → **With AM** → **With client**. |
-| 5. Client wants changes | Mia, then Leo | Mia: **Send for revisions** with the feedback. Leo: read it under *Revisions needed*, then **Submit revision**. |
-| 6. Finish | Mia | **With AM** → **With client** → **Client approved** → **Sent to design/dev**. **Sheet view** shows every column filled in. |
-| 7. Someone is sick | Mia | **Time off & holidays** → add *Sick* for a writer. The Dashboard shows it straight away. On their late piece, click **Suggest**, tick **Pin this date**, then save. |
-| 8. Admin jobs | Sam | **Writers**: change a daily limit. **Settings**: add a person, rename a list value, add your own field, rename a stage. |
+Steps after the writer's step are dated from the writer's due date in working days (weekends and
+holidays skipped), with the same spacing as the template. Steps someone already assigned in ClickUp
+are left alone. Change a step's wording on the template task in ClickUp, then press
+**Settings → Reload the template**; new requests use it from then on.
 
-### Tips
-- **Your practice changes stay in your own browser.** Colleagues won't see them, and Chrome and Safari each keep their own copy.
-- **Reset practice data** (at the top of every page) brings back the original made-up data.
-- If a page looks out of date after an update, press **Cmd + Shift + R** (Mac) or **Ctrl + Shift + R** (Windows) to reload it fully.
-- Red tags such as **Overdue** or **Past needed-by** are warnings, not stages. A piece at any stage can have one.
-- **Pin** a due date you've promised to someone. The automatic reshuffle in round 3 will never move it.
+Booking fields filled on the main task: Client, Content Type, Language, Target Words, Account
+Manager, Date Booked, AM Preferred Date, AM Latest Date, Ref (`C-0001`…), Notes, and when scheduled
+Content Writer, Rate (per word) and Writer Cost. Brief Link, Content Link, Content Guideline and
+Date Approved are used when the list has them (Settings can add them).
 
----
-
-## What each screen does
-
-- **Dashboard:**
-  - counts that need attention
-  - the **Writer week**: words booked against each writer's daily limit, with time off shown. Past days show what was actually delivered, and any late deliveries.
-  - what needs a decision, and what's due next
-- **Content:** every piece in one list.
-  - Filter by month, writer, client, AM, stage, priority, language, type, who booked it and who checked it.
-  - **Sheet view** shows every column from the old sheets.
-  - Click a row to edit it, move its stage, send it for revisions, and see who changed what.
-- **Book content:** pick the client, and the tool fills in the usual writer, AM and language, then suggests the earliest realistic due date. It warns you if:
-  - the date is after the *needed by* date (and suggests the backup writer)
-  - the booking pushes other pieces later
-- **Writers:** each writer's daily word limit for each weekday, their rate (USD per word) and their languages.
-- **Clients:** each client's language, AM, usual writer and backup writer.
-- **Time off & holidays:** writers tell the content team, who add it here. Holidays are added by hand. Due dates skip these days, and weekends.
-- **My work (writers):** their pieces with the simpler stage names, **Accept** and **Submit** buttons, and revision feedback. Writers never see pay.
-- **Settings (admin only):**
-  - **People:** add team members and writers, change roles, remove or give back access, and edit AMs. Removing access keeps past work.
-  - **Lists:** add, rename, reorder or remove Languages, Content types and Time off reasons. Renaming a value also updates every piece that uses it.
-  - **Fields & columns:** rename any field, choose which columns show in Compact and Sheet view, and add your own fields (text, number, date, link, tick box or dropdown). Tick **On booking form** to have one of your own fields filled in when a piece is booked.
-  - **Stages:** rename stages, separately for the team and for writers.
-  - **General:** the tool's name, and a button to reset all settings.
-
-## The 10 stages
-
-**Booked → With writer → Submitted → Formatting (Links team) → QC → With AM → With client → Revisions → Client approved → Sent to design/dev**
-
-- If the client wants changes, the piece goes to **Revisions**, and back to **QC** when the writer resubmits. Each loop counts as a revision round.
-- Writers see simpler names: **New → In progress → Submitted → Revisions needed → Done**.
-
-## How due dates are worked out
+## How due dates are suggested
 
 1. Each writer has a daily word limit for each weekday.
-2. Weekends, holidays and the writer's time off are skipped.
-3. Pieces fill the writer's days in order: Urgent, then High, then Normal. Within the same priority, the earliest booked goes first.
-4. A long piece spreads over several days. Its due date is the day its last words fit.
-5. A **pinned** date never moves. Its words are taken from the days just before it.
-6. New work starts the next working day after it's booked.
+2. Weekends, public holidays and the writer's time off have no capacity.
+3. Pieces already scheduled keep their ClickUp dates and use the days before their due date.
+4. The suggestion is the first date the new piece's words fit, starting the next working day.
+5. If the admin picks an earlier date that is already booked up, the dashboard lists the writer's
+   pieces that would move later. With one tick, their dates move in ClickUp too. Their writer and AM
+   are notified by ClickUp.
 
-## Look and feel
+## Screens
 
-The design follows the Move Ahead Media website (moveaheadmedia.co.th), the same as mam-th-quiz:
-- **Colours:** brand red `#EC3737`, near-black `#15171E`, white, and light grey `#F1F1F1`.
-- **Type:** Be Vietnam Pro, with Noto Sans Thai for Thai text. Headings are extra-bold.
-- **Shapes:** square corners, and bold uppercase buttons.
-- **Logo:** loaded straight from the company website.
+- **Dashboard** (admin, view only): counts that need attention, new requests to schedule, late or at
+  risk, the writer week (booked words against daily limits; past days show deliveries), writer due next.
+- **Pieces:** every piece in the list with filters; the side panel shows the facts, the 11 steps with
+  their people and dates (each links to ClickUp), the scheduler, and the history.
+- **Request content** (AM, admin): the form. Client search, type, language (from the client), words,
+  priority, brief link, preferred and latest date, notes. No writer or due date: the content team sets those.
+- **My requests** (AM): their requests and where each one is.
+- **Writers, Clients, Time off & holidays.**
+- **Reports:** words requested and delivered per month (12 months), per writer (delivered, on time,
+  late, cost), per client, per AM, per type and language; CSV download of every piece.
+- **Settings:** ClickUp list and template, fields check, dropdown options check, import clients and
+  writers from the ClickUp dropdowns, who gets each step (content team, main task owner, Links team,
+  QC rota), people and passwords, activity log.
 
-## Rules that keep this safe
+---
 
-- **No real client, writer or staff details ever go into this code.** Anyone can read it on GitHub. Real data will live in the private company Google Sheet from round 2.
-- For Google sign-in we only ever need the **Client ID**, which is public. **A Client secret must never be put here.**
-- Writers will never get access to the Google Sheet itself. The Google script checks who is signed in and hands back only their own work.
+## Running it
+
+Needs **Node 22.13 or newer** (Node 24 recommended). No `npm install`: nothing to install.
+
+```bash
+npm test              # automatic checks, including a full request → schedule run against a pretend ClickUp
+npm run try           # the app on http://localhost:3000 with a pretend ClickUp list in memory
+```
+
+`npm run try` needs a first admin: add `ADMIN_EMAIL=you@example.com ADMIN_PASSWORD=at-least-10-chars`
+in front of it the first time.
+
+### Settings (environment variables)
+
+See `settings.example` for the full list. The important ones:
+
+| Variable | What |
+|---|---|
+| `CLICKUP_TOKEN` | ClickUp personal token of the account Content Base acts as. Only ever on the server. |
+| `CLICKUP_LIST_ID` | The list that holds the pieces (can be changed later in Settings) |
+| `CLICKUP_TEMPLATE_TASK_ID` | The approved template task, e.g. `86bcf3f2f` (can be changed in Settings) |
+| `CLICKUP_TEAM_ID` | The workspace id (`9014737652`), for the member pickers |
+| `APP_URL` | The public https address (turns on secure cookies) |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | The first Content Team Admin: added to Admin accounts, and a password account on the first start only |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Optional: Google sign-in from the environment instead of Settings |
+| `DATA_DIR` | Where the SQLite database lives; put it on a volume |
+
+### Deploying (Coolify)
+
+Build from the `Dockerfile`, mount a persistent volume at `/data`, set the variables above, and
+expose port 3000. Health check: `GET /api/health`.
+
+Accounts from the command line inside the container:
+
+```bash
+node server/cli.js add-user --email name@moveaheadmedia.com --name "Name" --role admin|am|viewer
+node server/cli.js reset-password --email name@moveaheadmedia.com
+node server/cli.js list-users
+```
+
+### First-time set-up checklist (Settings)
+
+1. **ClickUp and workflow:** check the list is found, the required fields are present, and the 11
+   steps were read from the template.
+2. **Import clients and writers from ClickUp** (from the Client and Content Writer dropdowns), then
+   give each writer their ClickUp account (guest), daily word limits, languages and rate, and each
+   client their content guidelines link and usual and backup writer.
+3. **Who gets each step:** the content team, the Links team, and the QC rota.
+4. **Access control:** set up Google sign-in, check the allowed domains, add the admin accounts.
+5. **People:** add the AMs ahead of their first sign-in (or edit them afterwards) to link their ClickUp
+   account and their name in the Account Manager field.
 
 ---
 
 ## For developers
 
-Plain HTML, CSS and JavaScript (ES modules). There's no build step and nothing to install.
-
-```bash
-python3 tools/dev-server.py   # run it locally, then open http://localhost:8000
-npm test                      # automatic checks (needs Node 20 or newer)
-```
-
-Opening `index.html` by double-clicking it won't work, because browsers won't run a page's code from a file. Use the test server.
-`tools/dev-server.py` tells the browser not to keep old copies, so a normal refresh always shows your latest change.
-
-### How the code is organised
-
-| File | What it does |
+| Path | What it does |
 |---|---|
-| `index.html` | The page itself: loads the fonts, the styles and `app.js` |
-| `assets/css/styles.css` | The whole look, in one file. Brand colours are at the top |
-| `assets/js/app.js` | Sign-in, the side menu, moving between screens, and who can do what |
-| `assets/js/config.js` | Starting values: default lists, stage names, rates, the storage mode, and the Google Client ID (round 2) |
-| `assets/js/settings.js` | What the admin changes on the Settings page, laid on top of the starting values |
-| `assets/js/store.js` | **The only place that saves data.** Round 1 saves in the browser; round 2 adds a Google Sheet version with the same functions, so no screen has to change |
-| `assets/js/schedule.js` | The due-date rules (tested in `tests/schedule.test.js`) |
-| `assets/js/dates.js` | Date helpers. Dates are stored as `YYYY-MM-DD` and shown as DD/MM/YYYY |
-| `assets/js/custom-fields.js` | The admin's own extra fields: form inputs and table cells |
-| `assets/js/sample-data.js` | The made-up practice data. It uses example.com addresses only |
-| `assets/js/ui.js` | Shared pieces: stage tags, warning tags, side panel, messages, icons |
-| `assets/js/views/` | One file per screen |
-| `tests/` | Automatic checks for the due-date rules, dates, settings and practice data |
+| `server/index.js` | Starts the server; first admin; periodic ClickUp sync |
+| `server/app.js` | The JSON API (`/api/...`), who may call what, the page itself, security headers |
+| `server/service.js` | Local copy of the ClickUp list, pieces, and the background jobs that write to ClickUp (resumable: a failed job continues where it stopped) |
+| `server/clickup.js` | ClickUp API client: about 90 calls a minute, retries on rate limits and errors |
+| `server/workflow.js` | The steps (from the template task, or the built-in copy), date chaining, texts written into ClickUp |
+| `server/pieces.js` | Turns ClickUp tasks into pieces; the field names Content Base reads and writes |
+| `server/db.js` | SQLite (people, sessions, writers, clients, time off, holidays, settings, jobs, history, the list copy) |
+| `server/auth.js` | Passwords (scrypt), sessions (HttpOnly cookie), sign-in limits |
+| `server/access.js` | Access control rules and Google sign-in (OpenID Connect with PKCE) |
+| `server/fake-clickup.js` | A pretend ClickUp for tests and `npm run try` |
+| `assets/js/` | The page: `app.js` (frame, roles), `store.js` (data from `/api/state`), `schedule.js` (due-date rules), `views/` (one file per screen) |
 
-### Good to know
-- Every row has its own ID (for example `C-0001` or `W-01`), and tabs refer to each other by ID, never by name. Renaming things never breaks links, and moving to the Google Sheet or Supabase stays simple.
-- Every change is logged in the **History** tab, with who made it and when.
-- `SAMPLE_VERSION` in `sample-data.js`: raise it when the practice data changes shape. Everyone's browser then loads the new practice data.
+Good to know:
+- **Dates:** ClickUp keeps a date-only value as 04:00 in the creator's time zone, so dates are always
+  read in Asia/Bangkok (`TEAM_TIMEZONE`) and written as 12:00 UTC.
+- **Dropdown options:** ClickUp's API cannot add options to an existing dropdown. A new client, writer
+  or AM must be added as an option in ClickUp by hand; Settings lists the missing ones. Until then the
+  field stays empty on new tasks, and the name is still in the task name and description.
+- **Sync:** the list is re-read in full every 30 minutes and in between only what changed (on page
+  loads at most every 30 seconds, and every 5 minutes in the background). **Refresh from ClickUp**
+  does it at once.
+
+## Rules that keep this safe
+
+- **No real client, writer or staff details in this code.** The repository is public. Real data lives
+  in ClickUp and in the app's database.
+- **The ClickUp token is only ever an environment variable on the server.** Never commit it; never put
+  it in the page.
+- AMs only see their own requests; writers have no account here and see only their own ClickUp steps.

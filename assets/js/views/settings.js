@@ -1,573 +1,359 @@
-// Settings (admin only): people and access, dropdown lists, field names and columns,
-// extra fields, stage names, and the tool's name.
+// Settings (Content Team Admin only): the ClickUp list and workflow template, who gets each
+// step, the people who can sign in, and the activity log.
 
-import { PRIORITIES, ROLE_LABELS, STAGES } from '../config.js';
-import {
-  allFields, columnsFor, CUSTOM_TYPES, customFields, defaultSettings, FIELDS, LISTS, nextCustomId, SETTINGS_ID, settings,
-} from '../settings.js';
+import { get, post } from '../api.js';
+import { ROLE_LABELS, WEEKDAYS } from '../config.js';
+import { formatStamp } from '../dates.js';
 import { esc, formData, on, openDrawer, options, toast } from '../ui.js';
-import { openWriter } from './writers.js';
 
-const SECTIONS = [
+let tab = 'access';
+let setup = null;
+
+const TABS = [
+  { key: 'access', label: 'Access control' },
+  { key: 'clickup', label: 'ClickUp and workflow' },
+  { key: 'assign', label: 'Who gets each step' },
   { key: 'people', label: 'People' },
-  { key: 'lists', label: 'Lists' },
-  { key: 'fields', label: 'Fields & columns' },
-  { key: 'stages', label: 'Stages' },
   { key: 'general', label: 'General' },
+  { key: 'activity', label: 'Activity' },
 ];
-
-let section = 'people';
-
-// Saves the whole settings object: the defaults with the admin's changes on top.
-async function saveSettings(ctx, patch, note) {
-  await ctx.store.save('settings', { ...settings(), ...patch, id: SETTINGS_ID }, { by: ctx.person.id, note });
-}
-
-const field = (label, control, { wide = false, hint = '' } = {}) => `
-  <label class="field${wide ? ' field--wide' : ''}"><span class="field__label">${esc(label)}</span>${control}${hint ? `<span class="field__hint">${esc(hint)}</span>` : ''}</label>`;
 
 export function renderSettings(ctx) {
   const { el } = ctx;
-  ctx.setHeader({
-    title: 'Settings',
-    subtitle: 'Only the admin sees this page. Changes apply to everyone straight away.',
-  });
-
-  const draw = {
-    people: peopleSection, lists: listsSection, fields: fieldsSection, stages: stagesSection, general: generalSection,
-  }[section];
-
+  ctx.setHeader({ title: 'Settings', subtitle: 'The ClickUp list, the workflow template, who gets which step, and who can sign in.' });
   el.innerHTML = `
-    <nav class="tabs" aria-label="Settings sections">
-      ${SECTIONS.map(s => `<button type="button" class="tabs__btn" data-section="${s.key}" aria-pressed="${s.key === section}">${esc(s.label)}</button>`).join('')}
-    </nav>
-    <div class="settings">${draw(ctx)}</div>`;
-
-  on(el, 'click', '[data-section]', (event, btn) => {
-    section = btn.dataset.section;
-    ctx.refresh();
-  });
-
-  ({ people: bindPeople, lists: bindLists, fields: bindFields, stages: bindStages, general: bindGeneral })[section](ctx);
+    <div class="tabs" role="tablist">${TABS.map(t => `<button type="button" class="tabs__btn" role="tab" data-tab="${t.key}" aria-selected="${t.key === tab}">${esc(t.label)}</button>`).join('')}</div>
+    <div id="tab-body"><section class="panel"><p class="muted">Checking the ClickUp list…</p></section></div>`;
+  on(el, 'click', '[data-tab]', (event, btn) => { tab = btn.dataset.tab; renderSettings(ctx); });
+  load(ctx, false);
 }
 
-// ---- People ------------------------------------------------------------------
+async function load(ctx, force) {
+  const box = ctx.el.querySelector('#tab-body');
+  try {
+    if (!setup || force) setup = await get('/api/setup');
+  } catch (e) {
+    box.innerHTML = `<section class="panel"><p class="warn">${esc(e.message)}</p></section>`;
+    return;
+  }
+  ({ access: drawAccess, clickup: drawClickUp, assign: drawAssign, people: drawPeople, general: drawGeneral, activity: drawActivity })[tab](ctx, box);
+}
 
-function peopleSection(ctx) {
-  const { store, person } = ctx;
-  const team = store.all('team');
-  const writers = store.all('writers');
-  const ams = store.all('ams');
-  const content = store.all('content');
-  const clients = store.all('clients');
+const memberOptions = (selected = []) => (setup.members || []).map(m => `<option value="${m.id}"${selected.map(Number).includes(m.id) ? ' selected' : ''}>${esc(m.name)}${m.guest ? ' (guest)' : ''}</option>`).join('');
 
-  const access = p => (p.active === false ? '<span class="tag tag--off">No access</span>' : '<span class="tag tag--on">Can sign in</span>');
-  const teamUsed = id => content.some(c => c.bookedBy === id || c.qcBy === id);
-  const writerUsed = id => content.some(c => c.writerId === id) || clients.some(c => c.usualWriterId === id || c.backupWriterId === id)
-    || store.all('timeoff').some(t => t.writerId === id);
+// ---- Access control and Google sign-in (like the CM page) ---------------------------------------
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const DOMAIN_RE = /^(?!-)[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+
+// A list of chips with an input to add more. `locked` values cannot be removed.
+function tagInput({ name, label, hint, placeholder, values, validate, locked = [] }) {
   return `
-    <p class="settings__intro">Removing someone’s access keeps their past work and history. They can’t sign in, and they no longer appear when booking new work. You can give access back at any time.</p>
-
-    <section class="panel">
-      <div class="panel__head">
-        <div><h2>Content team</h2><p>Staff who sign in to book and manage content.</p></div>
-        <button type="button" class="btn btn--primary" data-act="add-team">Add team member</button>
+    <div class="tags" data-tags="${esc(name)}">
+      <span class="field__label">${esc(label)}</span>
+      ${hint ? `<span class="field__hint">${esc(hint)}</span>` : ''}
+      <ul class="tags__list">${values.map(v => tagItem(v, locked.includes(v))).join('')}</ul>
+      <div class="tags__add">
+        <input type="text" placeholder="${esc(placeholder)}" aria-label="${esc(`Add to ${label}`)}" data-validate="${esc(validate)}">
+        <button type="button" class="btn btn--small" data-add>Add</button>
       </div>
-      <div class="table-scroll"><table class="table">
-        <thead><tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">Access</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-        <tbody>${team.map(p => `
-          <tr>
-            <td><span class="t-title">${esc(p.name)}${p.id === person.id ? ' <span class="muted">(you)</span>' : ''}</span><span class="t-sub">${esc(p.email)}</span></td>
-            <td>${esc(ROLE_LABELS[p.role])}</td>
-            <td>${access(p)}</td>
-            <td class="t-actions">
-              <button type="button" class="btn btn--small" data-edit-team="${esc(p.id)}">Edit</button>
-              ${p.id !== person.id && !teamUsed(p.id) ? `<button type="button" class="btn btn--small btn--danger" data-delete="team" data-id="${esc(p.id)}">Delete</button>` : ''}
-            </td>
-          </tr>`).join('')}
-        </tbody>
-      </table></div>
-    </section>
-
-    <section class="panel">
-      <div class="panel__head">
-        <div><h2>Writers</h2><p>Internal and external writers. They only ever see their own work.</p></div>
-        <button type="button" class="btn btn--primary" data-act="add-writer">Add writer</button>
-      </div>
-      <div class="table-scroll"><table class="table">
-        <thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Access</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-        <tbody>${writers.map(w => `
-          <tr>
-            <td><span class="t-title">${esc(w.name)}</span><span class="t-sub">${esc(w.email)}</span></td>
-            <td>${esc(w.type)}</td>
-            <td>${access(w)}</td>
-            <td class="t-actions">
-              <button type="button" class="btn btn--small" data-edit-writer="${esc(w.id)}">Edit</button>
-              <button type="button" class="btn btn--small" data-toggle-writer="${esc(w.id)}">${w.active === false ? 'Give access' : 'Remove access'}</button>
-              ${!writerUsed(w.id) ? `<button type="button" class="btn btn--small btn--danger" data-delete="writers" data-id="${esc(w.id)}">Delete</button>` : ''}
-            </td>
-          </tr>`).join('')}
-        </tbody>
-      </table></div>
-      <p class="table-note">Delete only shows for people with no work, clients or time off yet. Everyone else can have their access removed instead.</p>
-    </section>
-
-    <section class="panel">
-      <div class="panel__head"><div><h2>AMs</h2><p>Account managers. They don’t sign in yet; their names are used on clients and pieces.</p></div></div>
-      <form class="list-editor" data-form="ams" novalidate>
-        <ul class="list-editor__rows">${ams.map(a => {
-          const uses = clients.filter(c => c.amId === a.id).length + content.filter(c => c.amId === a.id).length;
-          return `
-          <li data-id="${esc(a.id)}">
-            <input type="text" name="name" value="${esc(a.name)}" aria-label="AM name">
-            <span class="list-editor__note">${uses ? `Used ${uses} ${uses === 1 ? 'time' : 'times'}` : 'Not used yet'}</span>
-            <button type="button" class="btn btn--small btn--danger" data-remove-am="${esc(a.id)}" ${uses ? 'disabled title="Change the clients and pieces that use this AM first."' : ''}>Remove</button>
-          </li>`;
-        }).join('')}</ul>
-        <div class="list-editor__add">
-          <input type="text" name="newAm" placeholder="New AM’s name" aria-label="New AM's name">
-          <button type="button" class="btn" data-act="add-am">Add</button>
-        </div>
-        <p class="form-error" role="alert" hidden></p>
-        <div class="form-actions"><button type="submit" class="btn btn--primary">Save AMs</button></div>
-      </form>
-    </section>`;
+      <p class="form-error" role="alert" hidden></p>
+    </div>`;
 }
+const tagItem = (v, locked) => `<li class="tags__item${locked ? ' is-locked' : ''}" data-value="${esc(v)}"><span>${esc(v)}</span>${locked ? '<span class="field__hint">you</span>' : `<button type="button" data-remove aria-label="Remove ${esc(v)}">×</button>`}</li>`;
+const tagValues = (box, name) => [...box.querySelectorAll(`[data-tags="${name}"] .tags__item`)].map(li => li.dataset.value);
 
-function bindPeople(ctx) {
-  const { el, store, person } = ctx;
-  const by = person.id;
+async function drawAccess(ctx, box) {
+  box.innerHTML = '<section class="panel"><p class="muted">Loading…</p></section>';
+  let data;
+  try { data = await get('/api/access'); } catch (e) { box.innerHTML = `<section class="panel"><p class="warn">${esc(e.message)}</p></section>`; return; }
+  const { access, google, me } = data;
+  box.innerHTML = `
+    <form class="panel" data-form="access" novalidate>
+      <div class="panel__head"><div><h2>Access control</h2><p class="muted">Who can sign in with Google, and who are the Content Team Admins.</p></div></div>
+      <div class="access-grid">
+        ${tagInput({ name: 'allowedDomains', label: 'Allowed email domains', hint: 'Anyone with a Google account on these domains can sign in (as an AM).', placeholder: 'example.com', values: access.allowedDomains, validate: 'domain' })}
+        ${tagInput({ name: 'allowedEmails', label: 'Allowed emails', hint: 'Specific accounts outside the domains above.', placeholder: 'person@example.com', values: access.allowedEmails, validate: 'email' })}
+        ${tagInput({ name: 'adminEmails', label: 'Admin accounts', hint: 'Content Team Admins: the whole dashboard and these settings. Admins are always allowed to sign in.', placeholder: 'admin@moveaheadmedia.com', values: access.adminEmails, validate: 'email', locked: [me] })}
+      </div>
+      <p class="form-error" role="alert" hidden></p>
+      <div class="form-actions"><button type="submit" class="btn btn--primary">Save access</button></div>
+      <p class="field__hint">Taking someone off these lists signs them out straight away.</p>
+    </form>
 
-  on(el, 'click', '[data-act="add-team"]', () => openTeamMember(ctx, null));
-  on(el, 'click', '[data-edit-team]', (event, btn) => openTeamMember(ctx, btn.dataset.editTeam));
-  on(el, 'click', '[data-act="add-writer"]', () => openWriter(ctx, null));
-  on(el, 'click', '[data-edit-writer]', (event, btn) => openWriter(ctx, btn.dataset.editWriter));
+    <form class="panel form-grid" data-form="google" novalidate>
+      <div class="panel__head field--wide"><div><h2>Google sign-in</h2><p class="muted">OAuth client from Google Cloud Console (APIs &amp; Services → Credentials → OAuth client ID, type Web application).</p></div>
+        <span class="${google.ready ? 'stage stage--done' : 'stage stage--new'}">${google.ready ? 'On' : 'Not set up'}</span></div>
+      ${google.fromEnv ? '<p class="note field--wide">Set on the server (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET), so it cannot be changed here.</p>' : ''}
+      <div class="field field--wide"><span class="field__label">Authorised redirect URI (add this to the OAuth client)</span><p class="code-line">${esc(google.redirectUri)}</p></div>
+      <div class="field field--wide"><span class="field__label">Authorised JavaScript origin</span><p class="code-line">${esc(google.origin)}</p></div>
+      <label class="field field--wide"><span class="field__label">Client ID</span><input type="text" name="clientId" value="${esc(google.clientId)}" placeholder="123456789-abc.apps.googleusercontent.com" ${google.fromEnv ? 'disabled' : ''}></label>
+      <label class="field field--wide"><span class="field__label">Client secret</span><input type="password" name="clientSecret" autocomplete="off" placeholder="${google.hasSecret ? 'Saved. Type a new one to replace it.' : 'GOCSPX-…'}" ${google.fromEnv ? 'disabled' : ''}>
+        <span class="field__hint">Kept on the server; never shown again.</span></label>
+      <p class="form-error field--wide" role="alert" hidden></p>
+      ${google.fromEnv ? '' : '<div class="form-actions field--wide"><button type="submit" class="btn btn--primary">Save Google sign-in</button></div>'}
+    </form>`;
 
-  on(el, 'click', '[data-toggle-writer]', async (event, btn) => {
-    const w = store.get('writers', btn.dataset.toggleWriter);
-    const giving = w.active === false;
-    const open = store.all('content').filter(c => c.writerId === w.id && ['booked', 'with_writer', 'revisions'].includes(c.status)).length;
-    const warning = open
-      ? `\n\n${w.name} still has ${open} unfinished ${open === 1 ? 'piece' : 'pieces'}. They stay with ${w.name} until you give them to another writer on the Content page.`
-      : '';
-    if (!giving && !confirm(`Remove ${w.name}'s access? Their past work stays, and you can give access back later.${warning}`)) return;
-    await store.save('writers', { id: w.id, active: giving }, { by, note: giving ? 'Access given' : 'Access removed' });
-    toast(giving ? `${w.name} can sign in again.` : `${w.name} can no longer sign in.`);
-    ctx.refresh();
-  });
-
-  on(el, 'click', '[data-delete]', async (event, btn) => {
-    const tab = btn.dataset.delete;
-    const row = store.get(tab, btn.dataset.id);
-    if (!confirm(`Delete ${row.name}? This can't be undone.`)) return;
-    await store.remove(tab, row.id, { by, note: `Deleted ${row.name}` });
-    toast(`Deleted ${row.name}.`);
-    ctx.refresh();
-  });
-
-  // AMs: edit names in place, add new ones, remove unused ones, then save.
-  const form = el.querySelector('[data-form="ams"]');
-  const rows = form.querySelector('.list-editor__rows');
-  on(form, 'click', '[data-act="add-am"]', () => {
-    const input = form.elements.newAm;
-    const name = input.value.trim();
-    if (!name) return input.focus();
-    rows.insertAdjacentHTML('beforeend', `
-      <li data-id=""><input type="text" name="name" value="${esc(name)}" aria-label="AM name">
-        <span class="list-editor__note">New</span>
-        <button type="button" class="btn btn--small btn--danger" data-remove-am="">Remove</button></li>`);
+  const addTag = tags => {
+    const input = tags.querySelector('input');
+    const err = tags.querySelector('.form-error');
+    const kind = input.dataset.validate;
+    const raw = input.value.trim().toLowerCase().replace(kind === 'domain' ? /^@/ : /^$/, '');
+    if (!raw) return;
+    const ok = kind === 'domain' ? DOMAIN_RE.test(raw) : EMAIL_RE.test(raw);
+    if (!ok) { err.textContent = kind === 'domain' ? 'That is not a domain (example.com).' : 'That is not an email address.'; err.hidden = false; return; }
+    err.hidden = true;
+    const list = tags.querySelector('.tags__list');
+    if (![...list.children].some(li => li.dataset.value === raw)) list.insertAdjacentHTML('beforeend', tagItem(raw, false));
     input.value = '';
     input.focus();
-  });
-  on(form, 'click', '[data-remove-am]', (event, btn) => btn.closest('li').remove());
-  form.addEventListener('submit', async event => {
+  };
+  on(box, 'click', '[data-add]', (e, btn) => addTag(btn.closest('.tags')));
+  on(box, 'keydown', '.tags__add input', (e, input) => { if (e.key === 'Enter') { e.preventDefault(); addTag(input.closest('.tags')); } });
+  on(box, 'click', '[data-remove]', (e, btn) => btn.closest('.tags__item').remove());
+
+  box.querySelector('[data-form="access"]').addEventListener('submit', async event => {
     event.preventDefault();
-    const items = [...rows.querySelectorAll('li')].map(li => ({ id: li.dataset.id, name: li.querySelector('input').value.trim() }));
+    const form = event.target;
+    const error = form.querySelector(':scope > .form-error');
+    // Anything typed but not added yet counts too.
+    form.querySelectorAll('.tags').forEach(t => { if (t.querySelector('input').value.trim()) addTag(t); });
+    try {
+      await post('/api/access', { allowedDomains: tagValues(box, 'allowedDomains'), allowedEmails: tagValues(box, 'allowedEmails'), adminEmails: tagValues(box, 'adminEmails') });
+      error.hidden = true;
+      toast('Access saved.');
+      await ctx.store.load();
+    } catch (e) { error.textContent = e.message; error.hidden = false; }
+  });
+  box.querySelector('[data-form="google"]').addEventListener('submit', async event => {
+    event.preventDefault();
+    const form = event.target;
     const error = form.querySelector('.form-error');
-    if (items.some(i => !i.name)) {
-      error.textContent = 'Every AM needs a name.';
-      error.hidden = false;
-      return;
-    }
-    const kept = new Set(items.map(i => i.id).filter(Boolean));
-    for (const old of store.all('ams')) if (!kept.has(old.id)) await store.remove('ams', old.id, { by, note: `Removed AM ${old.name}` });
-    for (const i of items) {
-      const old = i.id ? store.get('ams', i.id) : null;
-      if (!old) await store.save('ams', { name: i.name }, { by, note: 'AM added' });
-      else if (old.name !== i.name) await store.save('ams', { id: i.id, name: i.name }, { by });
-    }
-    toast('AMs saved.');
-    ctx.refresh();
+    try {
+      const r = await post('/api/google', { clientId: form.elements.clientId.value.trim(), clientSecret: form.elements.clientSecret.value.trim() });
+      toast(r.ready ? 'Saved. Google sign-in is on: try it in a private window before signing out.' : 'Saved. Google sign-in needs both the client ID and the secret.');
+      drawAccess(ctx, box);
+    } catch (e) { error.textContent = e.message; error.hidden = false; }
   });
 }
 
-function openTeamMember(ctx, id) {
-  const { store, person } = ctx;
-  const p = id ? store.get('team', id) : { name: '', email: '', role: 'content', active: true };
-  const self = id === person.id;
+// ---- ClickUp and workflow ------------------------------------------------------------------------
+
+function drawClickUp(ctx, box) {
+  const r = setup.report;
+  const s = setup.settings;
+  const fields = Object.entries(r.fields || {});
+  const missingCreatable = fields.filter(([, f]) => !f.present && f.creatable).map(([k]) => k);
+  const miss = r.missingOptions || {};
+  const missList = (label, names) => (names?.length ? `<li><strong>${esc(label)}:</strong> ${names.map(esc).join(', ')}</li>` : '');
+  const wf = r.workflow;
+
+  box.innerHTML = `
+    ${r.problems?.length ? `<section class="panel warn" role="alert"><p><strong>Needs attention:</strong></p><ul>${r.problems.map(p => `<li>${esc(p)}</li>`).join('')}</ul></section>` : ''}
+    <section class="panel">
+      <div class="panel__head"><h2>ClickUp list</h2><button type="button" class="btn btn--small" data-act="recheck">Check again</button></div>
+      <form class="form-grid" data-form="list" novalidate>
+        <label class="field"><span class="field__label">List id</span><input type="text" name="listId" value="${esc(s.listId)}" inputmode="numeric" placeholder="901421951888"><span class="field__hint">The number at the end of the list’s link.</span></label>
+        <div class="field"><span class="field__label">Found</span><p>${r.listName ? `<strong>${esc(r.listName)}</strong>` : '<span class="muted">Not found</span>'}<br><span class="muted">${esc((r.statuses || []).map(x => x.status).join(' → '))}</span></p></div>
+        <label class="field"><span class="field__label">Template task id</span><input type="text" name="templateTaskId" value="${esc(s.templateTaskId)}" placeholder="86bcf3f2f"><span class="field__hint">The approved piece whose subtasks every new request copies. Empty: the built-in copy of the 11 steps.</span></label>
+        <div class="form-actions field--wide"><button type="submit" class="btn btn--primary">Save</button></div>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="panel__head"><h2>Workflow steps (${wf ? wf.steps.length : 0})</h2>
+        <button type="button" class="btn btn--small" data-act="template">Reload the template from ClickUp</button></div>
+      <p class="panel__text">${wf?.source === 'template' ? `Copied from <a href="https://app.clickup.com/t/${esc(wf.taskId)}" target="_blank" rel="noopener noreferrer">${esc(wf.name || wf.taskId)}</a>${wf.fetchedAt ? `, read ${esc(formatStamp(wf.fetchedAt))}` : ''}. Change a step’s wording on that task in ClickUp, then reload it here; new requests use it from then on.` : 'The built-in copy of the approved 11-step workflow.'}${wf?.warning ? ` <span class="warn-text">Last read failed: ${esc(wf.warning)}</span>` : ''}</p>
+      <div class="table-scroll"><table class="table table--compact">
+        <thead><tr><th>#</th><th>Team</th><th>Step</th><th>Handled by the app</th><th class="num">Days after the step before</th><th class="num">Length (days)</th></tr></thead>
+        <tbody>${(wf?.steps || []).map(x => `<tr${x.optional ? ' class="is-inactive"' : ''}><td>${esc(x.num)}</td><td>${esc(x.team)}</td><td>${x.optional ? '(if client feedback) ' : ''}${esc(x.title)}</td>
+          <td>${x.kind === 'booking' ? 'Closed when the AM sends the request' : x.kind === 'review' ? 'Assigned on request, closed when scheduled' : x.kind === 'writing' ? 'Writer and dates set when scheduled' : ''}</td>
+          <td class="num">${x.gap ?? ''}</td><td class="num">${x.days ?? ''}</td></tr>`).join('')}</tbody>
+      </table></div>
+      <p class="table-note">Steps after the writing step are dated from the writer’s due date, in working days (weekends and holidays skipped), using the gaps above.</p>
+    </section>
+
+    <section class="panel">
+      <div class="panel__head"><h2>Fields on the list</h2>${missingCreatable.length ? `<button type="button" class="btn btn--small" data-act="fields">Add the ${missingCreatable.length} missing optional ${missingCreatable.length === 1 ? 'field' : 'fields'}</button>` : ''}</div>
+      <div class="table-scroll"><table class="table table--compact">
+        <thead><tr><th>Field</th><th>Type</th><th>On the list</th></tr></thead>
+        <tbody>${fields.map(([, f]) => `<tr><td>${esc(f.name)}${f.required ? ' <span class="req">*</span>' : ''}</td><td>${esc(f.type)}</td><td>${f.present ? 'Yes' : f.required ? '<span class="flag flag--overdue">Missing</span>' : '<span class="muted">No (optional)</span>'}</td></tr>`).join('')}</tbody>
+      </table></div>
+      <p class="table-note">* needed. Without Brief Link, the brief is still written into the task description and the writer’s step.</p>
+    </section>
+
+    <section class="panel">
+      <div class="panel__head"><h2>Dropdown options</h2><button type="button" class="btn btn--small" data-act="import">Import clients and writers from ClickUp</button></div>
+      ${(miss.client?.length || miss.writer?.length || miss.am?.length) ? `
+        <p class="panel__text">These names are in Content Base but not yet options of the dropdown in ClickUp. ClickUp’s API cannot add options, so add them by hand (field menu → Edit field → add option), then press “Check again”. Until then the field is left empty on new tasks (the name still goes into the task name and description).</p>
+        <ul>${missList('Client', miss.client)}${missList('Content Writer', miss.writer)}${missList('Account Manager', miss.am)}</ul>`
+        : '<p class="panel__text">Every active client, writer and AM has a matching option in ClickUp.</p>'}
+    </section>`;
+
+  const form = box.querySelector('[data-form="list"]');
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    try {
+      await post('/api/settings', formData(form));
+      toast('Saved. Checking the list…');
+      await load(ctx, true);
+      await ctx.store.load();
+    } catch (e) { toast(e.message); }
+  });
+  const busy = async (btn, fn) => { btn.disabled = true; try { await fn(); } catch (e) { toast(e.message); } finally { btn.disabled = false; } };
+  on(box, 'click', '[data-act="recheck"]', (e, btn) => busy(btn, () => load(ctx, true)));
+  on(box, 'click', '[data-act="template"]', (e, btn) => busy(btn, async () => {
+    const r2 = await post('/api/setup/template-refresh');
+    toast(r2.warning ? `Could not read the template: ${r2.warning}` : `Read ${r2.steps} steps from the template.`);
+    await load(ctx, true);
+  }));
+  on(box, 'click', '[data-act="fields"]', (e, btn) => busy(btn, async () => {
+    if (!confirm(`Add these fields to the ClickUp list: ${missingCreatable.map(k => r.fields[k].name).join(', ')}?`)) return;
+    const { made } = await post('/api/setup/fields', { keys: missingCreatable });
+    toast(made.length ? `Added ${made.join(', ')} in ClickUp.` : 'Nothing to add.');
+    await load(ctx, true);
+  }));
+  on(box, 'click', '[data-act="import"]', (e, btn) => busy(btn, async () => {
+    const { added } = await post('/api/setup/import');
+    toast(`Added ${added.clients.length} clients and ${added.writers.length} writers from ClickUp.${added.writers.length ? ' Set the writers’ ClickUp accounts and daily limits on the Writers page.' : ''}`);
+    await ctx.store.load();
+    await load(ctx, true);
+  }));
+}
+
+// ---- Who gets each step ---------------------------------------------------------------------------
+
+function drawAssign(ctx, box) {
+  const a = setup.settings.assign || {};
+  const langs = ctx.store.options.language?.length ? ctx.store.options.language : ['English', 'Thai'];
+  const multi = (name, selected, hint) => `
+    <label class="field field--wide"><span class="field__label">${esc(name.label)}</span>
+      <select name="${name.key}" multiple size="5">${memberOptions(selected)}</select>
+      <span class="field__hint">${esc(hint)}</span></label>`;
+  box.innerHTML = `
+    ${setup.membersError ? `<section class="panel warn"><p>Could not load the ClickUp members: ${esc(setup.membersError)}</p></section>` : ''}
+    <form class="panel form-grid" data-form="assign" novalidate>
+      <p class="panel__text field--wide">When a piece is scheduled, each later step is given to a person. AM and client steps go to the piece’s AM; writer steps to its writer. Steps someone already assigned in ClickUp are left alone. Hold Ctrl (Cmd on a Mac) to choose more than one person.</p>
+      ${multi({ key: 'content', label: 'Content team' }, a.content || [], 'Gets the review step of every new request (this is the “new request” notification) and the other Content steps.')}
+      ${multi({ key: 'owner', label: 'Main task owner' }, a.owner || [], 'Assigned to the main task of every new request. Empty: the content team.')}
+      ${multi({ key: 'links', label: 'Links team' }, a.links || [], 'Gets the “Format the document” step.')}
+      <fieldset class="field--wide">
+        <legend class="field__label">Content QC rota</legend>
+        <p class="field__hint">Who gets the QC step, by the piece’s language and the weekday the QC falls on. Empty: the content team.</p>
+        <div class="table-scroll"><table class="table table--compact table--form">
+          <thead><tr><th>Language</th>${WEEKDAYS.map(d => `<th>${d.label}</th>`).join('')}</tr></thead>
+          <tbody>${langs.map(l => `<tr><td>${esc(l)}</td>${WEEKDAYS.map(d => `<td><select name="qc|${esc(l)}|${d.key}" aria-label="${esc(`${l} ${d.label}`)}"><option value="">Content team</option>${memberOptions(a.qc?.[l]?.[d.key] || [])}</select></td>`).join('')}</tr>`).join('')}</tbody>
+        </table></div>
+      </fieldset>
+      <div class="form-actions field--wide"><button type="submit" class="btn btn--primary">Save</button></div>
+    </form>`;
+  const form = box.querySelector('form');
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const pick = name => [...form.elements[name].selectedOptions].map(o => Number(o.value)).filter(Boolean);
+    const qc = {};
+    for (const el of form.elements) {
+      if (!el.name?.startsWith('qc|')) continue;
+      const [, lang, day] = el.name.split('|');
+      qc[lang] ??= {};
+      qc[lang][day] = el.value ? [Number(el.value)] : [];
+    }
+    try {
+      const { settings } = await post('/api/settings', { assign: { content: pick('content'), owner: pick('owner'), links: pick('links'), qc } });
+      setup.settings = settings;
+      toast('Saved. New requests and schedules use this from now on.');
+    } catch (e) { toast(e.message); }
+  });
+}
+
+// ---- People ------------------------------------------------------------------------------------------
+
+function drawPeople(ctx, box) {
+  const users = ctx.store.users;
+  box.innerHTML = `
+    <section class="panel table-panel">
+      <div class="panel__head"><h2>People who can sign in</h2><button type="button" class="btn btn--primary btn--small" data-act="add">Add a person</button></div>
+      <div class="table-scroll"><table class="table">
+        <thead><tr><th>Name</th><th>Role</th><th>ClickUp account</th><th>Name in the Account Manager field</th><th>Last sign-in</th><th></th></tr></thead>
+        <tbody>${users.map(u => `<tr${u.active ? '' : ' class="is-inactive"'}>
+          <td><span class="t-title">${esc(u.name)}</span><span class="t-sub">${esc(u.email || '')}</span></td>
+          <td>${esc(ROLE_LABELS[u.role])}${u.active ? '' : ' <span class="muted">(no access)</span>'}</td>
+          <td>${esc(setup.members.find(m => m.id === u.clickupUserId)?.name || (u.clickupUserId ? `#${u.clickupUserId}` : ''))}</td>
+          <td>${u.role === 'am' ? esc(u.amOption || u.name) : ''}</td>
+          <td class="t-date">${u.lastLoginAt ? esc(formatStamp(u.lastLoginAt)) : '<span class="muted">Never</span>'}</td>
+          <td class="t-actions"><button type="button" class="btn btn--small" data-edit="${u.id}">Edit</button></td>
+        </tr>`).join('')}</tbody>
+      </table></div>
+      <p class="table-note">People appear here after their first Google sign-in, or add them ahead to link their ClickUp account. Who may sign in, and who is an admin, is set under Access control. Admins use the whole dashboard; everyone else is an AM (request form and their own requests) unless made view only here (dashboard and reports, no changes). Writers don’t sign in: they work in ClickUp.</p>
+    </section>`;
+  on(box, 'click', '[data-act="add"]', () => openPerson(ctx, null));
+  on(box, 'click', '[data-edit]', (e, btn) => openPerson(ctx, Number(btn.dataset.edit)));
+}
+
+function openPerson(ctx, id) {
+  const u = id ? ctx.store.user(id) : { name: '', email: '', role: 'am', clickupUserId: null, amOption: '', active: true };
+  const isMe = id === ctx.me.id;
   const body = `
     <form class="form-grid" novalidate>
-      ${field('Name', `<input type="text" name="name" value="${esc(p.name)}" required>`)}
-      ${field('Email', `<input type="email" name="email" value="${esc(p.email)}" required>`, { hint: 'The Google account they sign in with.' })}
-      ${field('Role', `<select name="role" ${self ? 'disabled' : ''}>${options(Object.entries(ROLE_LABELS).filter(([k]) => k !== 'writer').map(([value, label]) => ({ value, label })), p.role)}</select>`,
-        { hint: self ? 'You can’t change your own role.' : 'Admins can also change writers, rates and these settings.' })}
-      <span class="check field--pad"><input type="checkbox" name="active" ${p.active !== false ? 'checked' : ''} ${self ? 'disabled' : ''}> Can sign in</span>
+      <label class="field"><span class="field__label">Name</span><input type="text" name="name" value="${esc(u.name)}" required></label>
+      <label class="field"><span class="field__label">Email</span><input type="email" name="email" value="${esc(u.email || '')}" required></label>
+      <label class="field"><span class="field__label">Role</span>${u.role === 'admin'
+        ? '<p>Content Team Admin <span class="field__hint">(from Access control → Admin accounts)</span></p><input type="hidden" name="role" value="admin">'
+        : `<select name="role">${options([{ value: 'am', label: ROLE_LABELS.am }, { value: 'viewer', label: ROLE_LABELS.viewer }], u.role)}</select>`}</label>
+      <label class="field"><span class="field__label">ClickUp account</span><select name="clickupUserId"><option value="">Not linked</option>${memberOptions(u.clickupUserId ? [u.clickupUserId] : [])}</select><span class="field__hint">AMs: their AM steps are assigned to this account.</span></label>
+      <label class="field field--wide"><span class="field__label">Name in ClickUp’s Account Manager field</span><input type="text" name="amOption" value="${esc(u.amOption)}" placeholder="${esc(u.name || 'Same as the name')}"><span class="field__hint">AMs only. Leave empty when it is the same as the name.</span></label>
+      ${isMe ? '' : `<span class="check field--wide"><input type="checkbox" name="active" ${u.active ? 'checked' : ''}> Can sign in</span>`}
       <p class="form-error field--wide" role="alert" hidden></p>
-      <div class="form-actions field--wide"><button type="submit" class="btn btn--primary">${id ? 'Save changes' : 'Add team member'}</button></div>
+      <div class="form-actions field--wide"><button type="submit" class="btn btn--primary">${id ? 'Save' : 'Add'}</button></div>
     </form>`;
-  const panel = openDrawer({ label: id || 'New team member', title: id ? p.name : 'Add a team member', body });
+  const panel = openDrawer({ label: id ? 'Person' : 'New person', title: id ? u.name : 'Add a person', body });
   const form = panel.querySelector('form');
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const d = formData(form);
-    const role = self ? p.role : d.role;
-    const active = self ? true : d.active;
-    const problems = [];
-    if (!d.name) problems.push('Add a name.');
-    if (!/^\S+@\S+\.\S+$/.test(d.email)) problems.push('Add a valid email.');
-    const taken = store.all('team').concat(store.all('writers')).some(x => x.email.toLowerCase() === d.email.toLowerCase() && x.id !== id);
-    if (taken) problems.push('Someone already uses that email.');
-    const adminsLeft = store.all('team').filter(x => x.id !== id && x.role === 'admin' && x.active !== false).length + (role === 'admin' && active ? 1 : 0);
-    if (!adminsLeft) problems.push('There must always be at least one admin who can sign in.');
-    if (problems.length) {
+    try {
+      const r = await post('/api/users', { id: id || undefined, ...d, active: isMe ? true : d.active, clickupUserId: d.clickupUserId || null });
+      await ctx.store.load();
+      toast(id ? `Saved ${r.user.name}.` : (r.allowed ? `Added ${r.user.name}. They can sign in with Google now.` : `Added ${r.user.name}, but their email is not on the access list yet: add it under Access control.`));
+      tab = 'people';
+      const bodyBox = ctx.el.querySelector('#tab-body');
+      if (bodyBox) drawPeople(ctx, bodyBox);
+    } catch (e) {
       const error = form.querySelector('.form-error');
-      error.textContent = problems.join(' ');
+      error.textContent = e.message;
       error.hidden = false;
-      return;
     }
-    const saved = await store.save('team', { ...(id ? { id } : {}), name: d.name, email: d.email, role, active }, { by: person.id, note: id ? '' : 'Team member added' });
-    toast(id ? `Saved ${saved.name}.` : `Added ${saved.name}.`);
-    ctx.refresh();
   });
 }
 
-// ---- Lists -------------------------------------------------------------------
+// ---- General and activity ------------------------------------------------------------------------------
 
-function listsSection() {
-  const s = settings();
-  return `
-    <p class="settings__intro">Change the choices in each dropdown. Renaming a value also updates every piece that uses it. Removing a value only stops it being offered; pieces that already use it keep it.</p>
-    <div class="settings__grid">
-      ${LISTS.map(l => `
-        <section class="panel">
-          <div class="panel__head"><div><h2>${esc(l.label)}</h2></div></div>
-          <form class="list-editor" data-list="${l.key}" novalidate>
-            <ul class="list-editor__rows">${s.lists[l.key].map(v => listRow(v, v)).join('')}</ul>
-            <div class="list-editor__add">
-              <input type="text" name="newValue" placeholder="Add a value" aria-label="New value for ${esc(l.label)}">
-              <button type="button" class="btn" data-act="add-value">Add</button>
-            </div>
-            <p class="form-error" role="alert" hidden></p>
-            <div class="form-actions">
-              <button type="submit" class="btn btn--primary">Save</button>
-              <button type="button" class="linkish" data-act="reset-list">Use the original list</button>
-            </div>
-          </form>
-        </section>`).join('')}
-      <section class="panel">
-        <div class="panel__head"><div><h2>Priorities</h2><p>Fixed, because due dates are planned by priority.</p></div></div>
-        <ul class="plain-list">${PRIORITIES.map(p => `<li>${esc(p)}</li>`).join('')}</ul>
-      </section>
-    </div>`;
+function drawGeneral(ctx, box) {
+  const s = setup.settings;
+  box.innerHTML = `
+    <form class="panel form-grid" novalidate>
+      <label class="field"><span class="field__label">Name of the tool</span><input type="text" name="appName" value="${esc(s.appName)}" maxlength="60"></label>
+      <span class="check field--wide"><input type="checkbox" name="startNextWorkingDay" ${s.startNextWorkingDay !== false ? 'checked' : ''}> New work starts the next working day after it is scheduled (not the same day)</span>
+      <div class="form-actions field--wide"><button type="submit" class="btn btn--primary">Save</button></div>
+    </form>`;
+  box.querySelector('form').addEventListener('submit', async event => {
+    event.preventDefault();
+    try {
+      const { settings } = await post('/api/settings', formData(event.target));
+      setup.settings = settings;
+      toast('Saved.');
+      await ctx.reload();
+    } catch (e) { toast(e.message); }
+  });
 }
 
-const listRow = (value, original) => `
-  <li data-original="${esc(original)}">
-    <input type="text" name="value" value="${esc(value)}" aria-label="Value">
-    <span class="list-editor__moves">
-      <button type="button" class="icon-btn icon-btn--small" data-move="up" aria-label="Move up">↑</button>
-      <button type="button" class="icon-btn icon-btn--small" data-move="down" aria-label="Move down">↓</button>
-    </span>
-    <button type="button" class="btn btn--small btn--danger" data-act="remove-value">Remove</button>
-  </li>`;
-
-function bindLists(ctx) {
-  const { el, store, person } = ctx;
-  for (const form of el.querySelectorAll('[data-list]')) {
-    const list = LISTS.find(l => l.key === form.dataset.list);
-    const rows = form.querySelector('.list-editor__rows');
-    const error = form.querySelector('.form-error');
-
-    on(form, 'click', '[data-act="add-value"]', () => {
-      const input = form.elements.newValue;
-      if (!input.value.trim()) return input.focus();
-      rows.insertAdjacentHTML('beforeend', listRow(input.value.trim(), ''));
-      input.value = '';
-      input.focus();
-    });
-    on(form, 'click', '[data-act="remove-value"]', (event, btn) => btn.closest('li').remove());
-    on(form, 'click', '[data-move]', (event, btn) => {
-      const li = btn.closest('li');
-      if (btn.dataset.move === 'up' && li.previousElementSibling) li.previousElementSibling.before(li);
-      if (btn.dataset.move === 'down' && li.nextElementSibling) li.nextElementSibling.after(li);
-      btn.focus();
-    });
-    on(form, 'click', '[data-act="reset-list"]', () => {
-      rows.innerHTML = defaultSettings().lists[list.key].map(v => listRow(v, settings().lists[list.key].includes(v) ? v : '')).join('');
-      toast('Original list restored. Save to keep it.');
-    });
-
-    form.addEventListener('submit', async event => {
-      event.preventDefault();
-      const items = [...rows.querySelectorAll('li')].map(li => ({ value: li.querySelector('input').value.trim(), original: li.dataset.original }));
-      const values = items.map(i => i.value);
-      let problem = '';
-      if (!values.length) problem = 'Keep at least one value.';
-      else if (values.some(v => !v)) problem = 'Values can’t be blank.';
-      else if (new Set(values.map(v => v.toLowerCase())).size !== values.length) problem = 'Each value can only appear once.';
-      if (problem) {
-        error.textContent = problem;
-        error.hidden = false;
-        return;
-      }
-      const renames = items.filter(i => i.original && i.original !== i.value);
-      const { tab, field: key } = list.usedBy;
-      let updated = 0;
-      for (const r of renames) {
-        for (const row of store.all(tab).filter(x => x[key] === r.original)) {
-          await store.save(tab, { id: row.id, [key]: r.value }, { by: person.id, note: `${list.label}: "${r.original}" renamed to "${r.value}" in Settings` });
-          updated++;
-        }
-      }
-      await saveSettings(ctx, { lists: { ...settings().lists, [list.key]: values } }, `${list.label} list changed`);
-      toast(updated ? `${list.label} saved. ${updated} ${updated === 1 ? 'record was' : 'records were'} updated with the new name.` : `${list.label} saved.`);
-      ctx.refresh();
-    });
+async function drawActivity(ctx, box) {
+  box.innerHTML = '<section class="panel"><p class="muted">Loading…</p></section>';
+  try {
+    const { history } = await get('/api/activity');
+    box.innerHTML = `<section class="panel"><div class="panel__head"><h2>Recent activity in Content Base</h2></div>
+      ${history.length ? `<ul class="log">${history.map(h => `<li><span class="log__when">${esc(formatStamp(h.at))}, ${esc(h.by || 'system')}</span> ${esc(h.action)}${h.note ? `: ${esc(h.note)}` : ''}${h.entity === 'piece' ? ` <a href="#/content/${esc(h.entityId)}">open</a>` : ''}</li>`).join('')}</ul>` : '<p class="empty">Nothing yet.</p>'}</section>`;
+  } catch (e) {
+    box.innerHTML = `<section class="panel"><p class="warn">${esc(e.message)}</p></section>`;
   }
-}
-
-// ---- Fields & columns ------------------------------------------------------------
-
-function fieldsSection() {
-  const s = settings();
-  const compact = new Set(columnsFor('compact'));
-  const sheet = new Set(columnsFor('sheet'));
-  const typeLabel = t => CUSTOM_TYPES.find(x => x.value === t)?.label || t;
-  const defaults = Object.fromEntries(FIELDS.map(f => [f.key, f.label]));
-  const locked = key => key === 'title' || key === 'status';
-
-  const rows = allFields().map(f => {
-    const custom = f.builtIn ? null : customFields().find(c => `custom:${c.id}` === f.key);
-    return `
-      <tr data-key="${esc(f.key)}">
-        <td>
-          <input type="text" name="label" value="${esc(f.builtIn ? (s.labels[f.key] || '') : f.label)}"
-            placeholder="${esc(f.builtIn ? defaults[f.key] : '')}" aria-label="Name for ${esc(f.label)}" ${f.builtIn ? '' : 'required'}>
-        </td>
-        <td class="t-center"><input type="checkbox" name="compact" aria-label="Show ${esc(f.label)} in Compact view" ${compact.has(f.key) ? 'checked' : ''} ${locked(f.key) ? 'checked disabled' : ''}></td>
-        <td class="t-center"><input type="checkbox" name="sheet" aria-label="Show ${esc(f.label)} in Sheet view" ${sheet.has(f.key) ? 'checked' : ''}></td>
-        <td>${f.builtIn ? '<span class="muted">Built in</span>' : `
-          <span class="t-title">${esc(typeLabel(custom.type))}</span>
-          ${custom.type === 'choice' ? `<input type="text" name="options" value="${esc((custom.options || []).join(', '))}" aria-label="Choices for ${esc(custom.label)}" placeholder="Choices, separated by commas">` : ''}`}
-        </td>
-        <td class="t-center">${f.builtIn ? '' : `<input type="checkbox" name="booking" aria-label="Show ${esc(custom.label)} on the Book content form" ${custom.showOnBooking ? 'checked' : ''}>`}</td>
-        <td class="t-actions">${f.builtIn ? '' : `<button type="button" class="btn btn--small btn--danger" data-delete-field="${esc(custom.id)}">Delete</button>`}</td>
-      </tr>`;
-  }).join('');
-
-  return `
-    <p class="settings__intro">Rename any field, choose which columns show in the Content list, and add fields of your own. Leave a name blank to use the original. Title and Stage always show in Compact view. For your own fields, tick <strong>On booking form</strong> to have them filled in when a piece is booked; otherwise they appear only in each piece\u2019s details.</p>
-
-    <section class="panel">
-      <div class="panel__head"><div><h2>Fields</h2><p>Renaming only changes what people see. The information itself stays the same.</p></div></div>
-      <form data-form="fields" novalidate>
-        <div class="table-scroll"><table class="table table--form">
-          <thead><tr>
-            <th scope="col">Name people see</th><th scope="col" class="t-center">Compact</th><th scope="col" class="t-center">Sheet view</th>
-            <th scope="col">Kind</th><th scope="col" class="t-center">On booking form</th><th scope="col"><span class="sr-only">Actions</span></th>
-          </tr></thead>
-          <tbody>${rows}</tbody>
-        </table></div>
-        <p class="form-error" role="alert" hidden></p>
-        <div class="form-actions form-actions--pad"><button type="submit" class="btn btn--primary">Save fields</button></div>
-      </form>
-    </section>
-
-    <section class="panel">
-      <div class="panel__head"><div><h2>Add a field</h2><p>For anything the team needs to record that isn’t here yet, like a target keyword.</p></div></div>
-      <form class="form-grid form-grid--tight" data-form="new-field" novalidate>
-        ${field('Name', '<input type="text" name="label" required placeholder="e.g. Target keyword">')}
-        ${field('Kind', `<select name="type">${options(CUSTOM_TYPES, 'text')}</select>`)}
-        ${field('Choices', '<input type="text" name="options" placeholder="e.g. Yes, No, Maybe">', { wide: true, hint: 'Only for Dropdown. Separate choices with commas.' })}
-        <span class="check"><input type="checkbox" name="booking"> Show on the Book content form</span>
-        <span class="check"><input type="checkbox" name="compact"> Show in Compact view</span>
-        <span class="check"><input type="checkbox" name="sheet" checked> Show in Sheet view</span>
-        <p class="form-error field--wide" role="alert" hidden></p>
-        <div class="form-actions field--wide"><button type="submit" class="btn btn--primary">Add field</button></div>
-      </form>
-    </section>`;
-}
-
-const splitChoices = text => [...new Set(String(text || '').split(',').map(x => x.trim()).filter(Boolean))];
-
-function bindFields(ctx) {
-  const { el } = ctx;
-  const form = el.querySelector('[data-form="fields"]');
-  const defaults = Object.fromEntries(FIELDS.map(f => [f.key, f.label]));
-
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
-    const labels = {};
-    const columns = { compact: [], sheet: [] };
-    const extras = customFields().map(f => ({ ...f }));
-    const problems = [];
-
-    for (const tr of form.querySelectorAll('tr[data-key]')) {
-      const key = tr.dataset.key;
-      const name = tr.querySelector('[name="label"]').value.trim();
-      const compact = tr.querySelector('[name="compact"]');
-      if (compact.checked || compact.disabled) columns.compact.push(key);
-      if (tr.querySelector('[name="sheet"]').checked) columns.sheet.push(key);
-      if (key.startsWith('custom:')) {
-        const f = extras.find(x => `custom:${x.id}` === key);
-        if (!name) problems.push('Your own fields need a name.');
-        f.label = name || f.label;
-        f.showOnBooking = tr.querySelector('[name="booking"]').checked;
-        const choices = tr.querySelector('[name="options"]');
-        if (choices) {
-          f.options = splitChoices(choices.value);
-          if (!f.options.length) problems.push(`${f.label} needs at least one choice.`);
-        }
-      } else if (name && name !== defaults[key]) {
-        labels[key] = name;
-      }
-    }
-    if (problems.length) {
-      const error = form.querySelector('.form-error');
-      error.textContent = [...new Set(problems)].join(' ');
-      error.hidden = false;
-      return;
-    }
-    await saveSettings(ctx, { labels, columns, customFields: extras }, 'Fields and columns changed');
-    toast('Fields saved.');
-    ctx.refresh();
-  });
-
-  on(form, 'click', '[data-delete-field]', async (event, btn) => {
-    const f = customFields().find(x => x.id === btn.dataset.deleteField);
-    if (!confirm(`Delete the field "${f.label}"? Values already saved on pieces are kept but no longer shown.`)) return;
-    const s = settings();
-    const key = `custom:${f.id}`;
-    await saveSettings(ctx, {
-      customFields: s.customFields.filter(x => x.id !== f.id),
-      columns: { compact: s.columns.compact.filter(k => k !== key), sheet: s.columns.sheet.filter(k => k !== key) },
-    }, `Field "${f.label}" deleted`);
-    toast(`Deleted the field "${f.label}".`);
-    ctx.refresh();
-  });
-
-  const add = el.querySelector('[data-form="new-field"]');
-  add.addEventListener('submit', async event => {
-    event.preventDefault();
-    const d = formData(add);
-    const error = add.querySelector('.form-error');
-    const choices = splitChoices(d.options);
-    const taken = allFields().some(f => f.label.toLowerCase() === d.label.toLowerCase());
-    const problem = !d.label ? 'Give the field a name.'
-      : taken ? 'There’s already a field with that name.'
-      : d.type === 'choice' && !choices.length ? 'Add at least one choice for the dropdown.' : '';
-    if (problem) {
-      error.textContent = problem;
-      error.hidden = false;
-      return;
-    }
-    const s = settings();
-    const id = nextCustomId(s.customFields);
-    const newField = { id, label: d.label, type: d.type, options: d.type === 'choice' ? choices : [], showOnBooking: d.booking };
-    await saveSettings(ctx, {
-      customFields: [...s.customFields, newField],
-      columns: {
-        compact: d.compact ? [...s.columns.compact, `custom:${id}`] : s.columns.compact,
-        sheet: d.sheet ? [...s.columns.sheet, `custom:${id}`] : s.columns.sheet,
-      },
-    }, `Field "${d.label}" added`);
-    toast(`Added the field "${d.label}".`);
-    ctx.refresh();
-  });
-}
-
-// ---- Stages ------------------------------------------------------------------------
-
-function stagesSection() {
-  const saved = settings().stages;
-  return `
-    <p class="settings__intro">Rename the stages. Their order and what they do stay the same. Leave a name blank to use the original.</p>
-    <section class="panel">
-      <form data-form="stages" novalidate>
-        <div class="table-scroll"><table class="table table--form">
-          <thead><tr><th scope="col">#</th><th scope="col">Name the team sees</th><th scope="col">Name writers see</th></tr></thead>
-          <tbody>${STAGES.map((st, i) => `
-            <tr data-key="${st.key}">
-              <td class="t-id">${i + 1}</td>
-              <td><input type="text" name="label" value="${esc(saved[st.key]?.label || '')}" placeholder="${esc(st.label)}" aria-label="Team name for stage ${i + 1}"></td>
-              <td><input type="text" name="writer" value="${esc(saved[st.key]?.writer || '')}" placeholder="${esc(st.writer)}" aria-label="Writer name for stage ${i + 1}"></td>
-            </tr>`).join('')}
-          </tbody>
-        </table></div>
-        <div class="form-actions form-actions--pad"><button type="submit" class="btn btn--primary">Save stages</button></div>
-      </form>
-    </section>`;
-}
-
-function bindStages(ctx) {
-  const form = ctx.el.querySelector('[data-form="stages"]');
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
-    const stages = {};
-    for (const tr of form.querySelectorAll('tr[data-key]')) {
-      const def = STAGES.find(s => s.key === tr.dataset.key);
-      const label = tr.querySelector('[name="label"]').value.trim();
-      const writer = tr.querySelector('[name="writer"]').value.trim();
-      const entry = {};
-      if (label && label !== def.label) entry.label = label;
-      if (writer && writer !== def.writer) entry.writer = writer;
-      if (Object.keys(entry).length) stages[def.key] = entry;
-    }
-    await saveSettings(ctx, { stages }, 'Stage names changed');
-    toast('Stages saved.');
-    ctx.refresh();
-  });
-}
-
-// ---- General ----------------------------------------------------------------------
-
-function generalSection() {
-  return `
-    <section class="panel">
-      <div class="panel__head"><div><h2>Tool name</h2><p>Shown in the menu, on the sign-in page and in the browser tab.</p></div></div>
-      <form class="form-grid form-grid--tight" data-form="general" novalidate>
-        ${field('Name', `<input type="text" name="appName" value="${esc(settings().appName)}" required>`)}
-        <p class="form-error field--wide" role="alert" hidden></p>
-        <div class="form-actions field--wide"><button type="submit" class="btn btn--primary">Save</button></div>
-      </form>
-    </section>
-    <section class="panel">
-      <div class="panel__head"><div><h2>Start again</h2><p>Puts every name, list, column and stage back to how it was. Your own fields are removed, and their saved values are hidden.</p></div></div>
-      <div class="form-actions form-actions--pad"><button type="button" class="btn btn--danger" data-act="reset-settings">Reset all settings</button></div>
-    </section>`;
-}
-
-function bindGeneral(ctx) {
-  const { el } = ctx;
-  const form = el.querySelector('[data-form="general"]');
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
-    const { appName } = formData(form);
-    if (!appName) {
-      const error = form.querySelector('.form-error');
-      error.textContent = 'Give the tool a name.';
-      error.hidden = false;
-      return;
-    }
-    await saveSettings(ctx, { appName }, 'Tool name changed');
-    toast('Name saved.');
-    ctx.refresh();
-  });
-  on(el, 'click', '[data-act="reset-settings"]', async () => {
-    if (!confirm('Reset all settings to how they were at the start?')) return;
-    await ctx.store.save('settings', { ...defaultSettings(), id: SETTINGS_ID }, { by: ctx.person.id, note: 'All settings reset' });
-    toast('Settings reset.');
-    ctx.refresh();
-  });
 }

@@ -1,6 +1,5 @@
 // Small shared helpers for building screens.
 
-import { stages } from './settings.js';
 import { addDays, isWeekend, nextWorkingDay, startOfWeek } from './dates.js';
 
 // ---- Safe text and links -------------------------------------------------
@@ -25,20 +24,16 @@ export function extLink(url, label) {
 export const words = n => Number(n || 0).toLocaleString('en-GB');
 export const money = n => `$${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 export const rateText = n => `$${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
-export const costOf = piece => (Number(piece.words) || 0) * (Number(piece.rate) || 0);
 
 export const initials = name => String(name || '?').split(/\s+/).map(p => p[0]).slice(0, 2).join('').toUpperCase();
 
 // ---- Stages, priority and warnings --------------------------------------
 
-export const stageOf = key => stages().find(s => s.key === key) || stages()[0];
-export const stageIndex = key => stages().findIndex(s => s.key === key);
-export const WRITING = ['booked', 'with_writer'];
-export const FINISHED = ['approved', 'sent'];
-
-export function stageChip(key, { writerView = false } = {}) {
-  const s = stageOf(key);
-  return `<span class="stage stage--${s.tone}">${esc(writerView ? s.writer : s.label)}</span>`;
+// A piece's stage comes from its first open step in ClickUp (see server/pieces.js).
+export function stageChip(piece, { long = false } = {}) {
+  const st = piece.stage || { label: '', tone: 'prod' };
+  const text = long ? st.label : (st.short || st.label);
+  return `<span class="stage stage--${esc(st.tone)}" title="${esc(st.label)}">${esc(text)}</span>`;
 }
 
 export function priorityTag(p) {
@@ -47,26 +42,20 @@ export function priorityTag(p) {
   return '<span class="prio prio--normal">Normal</span>';
 }
 
-export function openRevision(pieceId, revisions) {
-  return revisions
-    .filter(r => r.contentId === pieceId && !r.dateReturned)
-    .sort((a, b) => b.round - a.round)[0] || null;
-}
+export const isWriting = p => !p.closed && p.writing && !p.writing.closed && p.scheduled;
 
 // Red warning tags. These are never stages: a piece at any stage can carry one.
-export function flagsFor(piece, { today, revisions = [] }) {
+export function flagsFor(p, { today }) {
   const flags = [];
-  const writing = WRITING.includes(piece.status);
-  if (writing && piece.dueDate && piece.dueDate < today) flags.push({ kind: 'overdue', label: 'Overdue' });
-  if (piece.status === 'revisions') {
-    const rev = openRevision(piece.id, revisions);
-    if (rev?.dueDate && rev.dueDate < today) flags.push({ kind: 'overdue', label: 'Revision overdue' });
+  if (p.closed) return flags;
+  if (isWriting(p) && p.writing.due && p.writing.due < today) flags.push({ kind: 'overdue', label: 'Writer late' });
+  else {
+    const cur = p.steps.find(s => !s.closed);
+    if (cur && cur.due && cur.due < today && p.stage.key !== 'new') flags.push({ kind: 'overdue', label: 'Step overdue' });
   }
-  if (!FINISHED.includes(piece.status) && piece.neededBy && piece.neededBy < today) {
-    flags.push({ kind: 'past', label: 'Past needed-by' });
-  } else if (writing && piece.neededBy && piece.dueDate && piece.dueDate > piece.neededBy) {
-    flags.push({ kind: 'risk', label: 'Due after needed-by' });
-  }
+  if (!p.scheduled && p.amPreferred && p.amPreferred <= addDays(today, 3)) flags.push({ kind: 'risk', label: 'Needed soon' });
+  if (p.amLatest && p.amLatest < today) flags.push({ kind: 'past', label: 'Past AM latest date' });
+  else if (p.scheduled && p.amLatest && p.writing?.due && p.writing.due > p.amLatest) flags.push({ kind: 'risk', label: 'Due after AM latest date' });
   return flags;
 }
 
@@ -78,31 +67,20 @@ export function thisWeek(today) {
   return { start, end: addDays(start, 6) };
 }
 
-// Quick buttons, shared by the dashboard counts and the Content list so both agree.
+// Quick buttons, shared by the dashboard counts and the Pieces list so both agree.
 export const QUICK = {
+  new: { label: 'To schedule', test: p => p.stage.key === 'new' },
+  overdue: { label: 'Late', test: (p, { today }) => flagsFor(p, { today }).some(f => f.kind === 'overdue') },
   week: {
-    label: 'Due this week',
-    test: (c, { today }) => {
+    label: 'Writer due this week',
+    test: (p, { today }) => {
       const { start, end } = thisWeek(today);
-      return WRITING.includes(c.status) && c.dueDate >= start && c.dueDate <= end;
+      return isWriting(p) && p.writing.due >= start && p.writing.due <= end;
     },
   },
-  overdue: {
-    label: 'Overdue',
-    test: (c, { today, revisions }) => flagsFor(c, { today, revisions }).some(f => f.kind === 'overdue'),
-  },
-  urgent: {
-    label: 'Urgent',
-    test: c => c.priority === 'Urgent' && !FINISHED.includes(c.status),
-  },
-  qc: {
-    label: 'Waiting for QC',
-    test: c => c.status === 'qc',
-  },
-  revisions: {
-    label: 'Open revisions',
-    test: c => c.status === 'revisions',
-  },
+  review: { label: 'QC and AM review', test: p => !p.closed && ['qc', 'links', 'am'].includes(p.steps.find(s => !s.closed)?.role) && p.stage.key !== 'new' },
+  revisions: { label: 'In revisions', test: p => p.stage.tone === 'rev' },
+  urgent: { label: 'Urgent', test: p => p.priority === 'Urgent' && !p.closed },
 };
 
 // ---- Forms -----------------------------------------------------------------
@@ -218,6 +196,10 @@ export const ICONS = {
   clients: svg('<path d="M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16"/><path d="M16 9h2a2 2 0 0 1 2 2v10M8 7h4M8 11h4M8 15h4M2 21h20"/>'),
   timeoff: svg('<rect x="3" y="4.5" width="18" height="16.5" rx="2"/><path d="M3 9.5h18M8 2.5v4M16 2.5v4"/>'),
   mywork: svg('<path d="M9 11l2 2 4-4"/><rect x="3" y="3" width="18" height="18" rx="2"/>'),
+  reports: svg('<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'),
+  request: svg('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M12 12v6M9 15h6"/>'),
+  refresh: svg('<path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/>'),
+  ext: svg('<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>'),
   close: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
   menu: svg('<path d="M4 7h16M4 12h16M4 17h16"/>'),
   pin: svg('<path d="M9 4h6l-1 6 3 3H7l3-3-1-6zM12 13v8"/>'),

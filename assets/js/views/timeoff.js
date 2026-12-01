@@ -1,20 +1,22 @@
 // Time off & holidays. Writers tell the content team; the team adds it here.
 // Due dates skip these days.
 
-import { listValues } from '../settings.js';
+import { del, post } from '../api.js';
+import { TIME_OFF_REASONS } from '../config.js';
 import { addDays, addMonths, formatDate, isWeekend, monthKey, monthLabel, startOfWeek } from '../dates.js';
-import { esc, formData, on, options, toast, WRITING } from '../ui.js';
+import { esc, formData, isWriting, on, options, toast } from '../ui.js';
 
 let month = '';
 let notice = '';
 
 export function renderTimeOff(ctx) {
-  const { el, store, today, lookup, person } = ctx;
+  const { el, store, today } = ctx;
+  const writerName = id => store.writer(id)?.name || '';
   if (!month) month = monthKey(today);
-  const canManage = ctx.can('manage-timeoff');
-  const timeOff = store.all('timeoff').sort((a, b) => (a.from < b.from ? 1 : -1));
-  const holidays = store.all('holidays').sort((a, b) => (a.date < b.date ? -1 : 1));
-  const writers = store.all('writers').filter(w => w.active);
+  const canManage = ctx.can('manage');
+  const timeOff = [...store.timeoff].sort((a, b) => (a.from < b.from ? 1 : -1));
+  const holidays = [...store.holidays].sort((a, b) => (a.date < b.date ? -1 : 1));
+  const writers = store.writers.filter(w => w.active);
 
   ctx.setHeader({
     title: 'Time off & holidays',
@@ -33,7 +35,7 @@ export function renderTimeOff(ctx) {
       <div class="${classes}" role="gridcell" aria-label="${esc(formatDate(d))}">
         <span class="cal__num">${Number(d.slice(8))}</span>
         ${hol.map(h => `<span class="cal__chip cal__chip--holiday">${esc(h.name)}</span>`).join('')}
-        ${off.map(t => `<span class="cal__chip cal__chip--${['leave', 'sick'].includes(t.reason.toLowerCase()) ? t.reason.toLowerCase() : 'other'}">${esc(lookup.name('writers', t.writerId).split(' ')[0])}, ${esc(t.reason.toLowerCase())}</span>`).join('')}
+        ${off.map(t => `<span class="cal__chip cal__chip--${['leave', 'sick'].includes(t.reason.toLowerCase()) ? t.reason.toLowerCase() : 'other'}">${esc(writerName(t.writerId).split(' ')[0])}, ${esc(t.reason.toLowerCase())}</span>`).join('')}
       </div>`);
   }
   const rowsOfSeven = [];
@@ -43,7 +45,7 @@ export function renderTimeOff(ctx) {
   const offRows = timeOff.length ? timeOff.map(t => `
     <li class="${t.to < today ? 'is-past' : ''}">
       <span class="list-row__main">
-        <strong>${esc(lookup.name('writers', t.writerId))}</strong>
+        <strong>${esc(writerName(t.writerId))}</strong>
         <span>${esc(t.reason)}: ${esc(formatDate(t.from))}${t.to !== t.from ? ` to ${esc(formatDate(t.to))}` : ''}${t.note ? `. ${esc(t.note)}` : ''}</span>
       </span>
       ${canManage ? `<button type="button" class="btn btn--small" data-remove="timeoff" data-id="${esc(t.id)}">Remove</button>` : ''}
@@ -81,7 +83,7 @@ export function renderTimeOff(ctx) {
             <label class="field field--wide"><span class="field__label">Writer</span><select name="writerId" required>${options(writers.map(w => ({ value: w.id, label: w.name })), '', { blank: 'Choose a writer' })}</select></label>
             <label class="field"><span class="field__label">From</span><input type="date" name="from" value="${esc(today)}" required></label>
             <label class="field"><span class="field__label">To</span><input type="date" name="to" value="${esc(today)}" required></label>
-            <label class="field"><span class="field__label">Reason</span><select name="reason">${options(listValues('timeOffReasons'), listValues('timeOffReasons')[0])}</select></label>
+            <label class="field"><span class="field__label">Reason</span><select name="reason">${options(TIME_OFF_REASONS, 'Leave')}</select></label>
             <label class="field"><span class="field__label">Note</span><input type="text" name="note" placeholder="Optional"></label>
             <p class="form-error field--wide" role="alert" hidden></p>
             <div class="form-actions field--wide"><button type="submit" class="btn btn--primary">Add time off</button></div>
@@ -124,14 +126,15 @@ export function renderTimeOff(ctx) {
     if (!d.writerId) return fail(form, 'Choose a writer.');
     if (!d.from || !d.to) return fail(form, 'Add both dates.');
     if (d.to < d.from) return fail(form, 'The end date is before the start date.');
-    await store.save('timeoff', d, { by: person.id, note: `${d.reason} added` });
-
-    const name = lookup.name('writers', d.writerId);
-    const affected = store.all('content').filter(c => c.writerId === d.writerId && WRITING.includes(c.status) && c.dueDate >= d.from);
+    try { await post('/api/timeoff', d); } catch (e) { return fail(form, e.message); }
+    await store.load();
+    const w = store.writer(d.writerId);
+    const name = w?.name || '';
+    const affected = w ? store.pieces.filter(p => isWriting(p) && store.writerOf(p)?.id === w.id && p.writing.due >= d.from && (p.writing.start || p.writing.due) <= d.to) : [];
     notice = affected.length
-      ? `Added ${esc(name)}’s time off. ${affected.length} of their pieces ${affected.length === 1 ? 'is' : 'are'} due on or after ${esc(formatDate(d.from))} and may need a new date:
-         <a href="#/content?writer=${esc(d.writerId)}">see ${esc(name)}’s pieces</a>. Automatic reshuffling comes in round 3.`
-      : `Added ${esc(name)}’s time off. None of their pieces are affected.`;
+      ? `Added ${esc(name)}’s time off. ${affected.length} of their pieces ${affected.length === 1 ? 'is' : 'are'} being written in that time and may need a new date:
+         <a href="#/content?writer=${esc(d.writerId)}">see ${esc(name)}’s pieces</a>. Open one and use “Change the writer or dates”; the dates in ClickUp change with it.`
+      : `Added ${esc(name)}’s time off. None of their booked pieces fall in it.`;
     month = monthKey(d.from);
     ctx.refresh();
   });
@@ -142,7 +145,8 @@ export function renderTimeOff(ctx) {
     const d = formData(form);
     if (!d.date || !d.name) return fail(form, 'Add the date and a name.');
     if (holidays.some(h => h.date === d.date)) return fail(form, 'There’s already a holiday on that date.');
-    await store.save('holidays', d, { by: person.id, note: 'Holiday added' });
+    try { await post('/api/holidays', d); } catch (e) { return fail(form, e.message); }
+    await store.load();
     toast(`Added ${d.name} on ${formatDate(d.date)}.`);
     month = monthKey(d.date);
     ctx.refresh();
@@ -151,8 +155,8 @@ export function renderTimeOff(ctx) {
   on(el, 'click', '[data-remove]', async (event, btn) => {
     const tab = btn.dataset.remove;
     if (!confirm(tab === 'holidays' ? 'Remove this holiday?' : 'Remove this time off?')) return;
-    await store.remove(tab, btn.dataset.id, { by: person.id });
+    try { await del(`/api/${tab === 'holidays' ? 'holidays' : 'timeoff'}/${encodeURIComponent(btn.dataset.id)}`); } catch (e) { toast(e.message); return; }
     toast('Removed.');
-    ctx.refresh();
+    await ctx.reload();
   });
 }
